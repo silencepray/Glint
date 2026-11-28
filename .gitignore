@@ -1,0 +1,30 @@
+# 构建产物 —— 每次 build.ps1 都会重新生成，几百 MB，不要进仓库
+dist/
+build/
+*.spec
+assets/app.ico.bak
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+*.pyd
+*.egg-info/
+.venv/
+venv/
+
+# 运行时生成
+config.json
+translator.log
+selftest.log
+*.log
+
+# 本地临时目录（上传副本、便携 Git 工具链）
+_github_upload/
+_tools/
+
+# 系统垃圾
+Thumbs.db
+desktop.ini
+.DS_Store
+.idea/
+.vscode/

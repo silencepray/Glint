@@ -1,0 +1,647 @@
+# -*- coding: utf-8 -*-
+"""
+设置窗口
+========
+把 config.json 里那些需要手改的项，变成能点能填的界面。
+
+设计取舍：
+* **三个选项卡，而不是一页长表单。**
+  一页堆到底会把窗口撑到 900 逻辑像素高，屏幕放不下、底部按钮被裁。
+  分页后窗口固定 560x400，任何屏幕上都能完整显示。
+* **不用 ttk 的默认皮肤。** clam 配自定义色，控件仍然土。
+  这里全部用 tk 原生控件 + 显式配色，视觉才能和浮窗统一。
+* **浅色/深色都跟随浮窗主题。** 打开设置时看到的颜色，
+  就是浮窗会用的颜色。
+* **非模态。** 不 grab_set，改完可以立刻在别的窗口划词验证。
+* **保存即热重载。** 写回 config.json 后直接通知主程序重建引擎。
+
+窗口打开期间，主程序会暂停"划词自动触发"——
+否则在这里拖滚动条都会被当成划词。
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import threading
+import tkinter as tk
+from tkinter import ttk
+from typing import Callable, Optional
+
+from langs import LANGUAGES, POPULAR, lang_label
+from popup import dpi_scale
+from theme import palette, resolve_theme
+
+FONT = "Microsoft YaHei UI"
+
+# 强调色预设：几个足够分辨的品牌色
+ACCENTS = ["#2f6feb", "#0f9d76", "#e0552f", "#8b5cf6", "#0b8fbf", "#d946a0"]
+
+TABS = (("general", "常规"), ("engine", "翻译引擎"), ("look", "外观"))
+
+
+class SettingsWindow:
+    def __init__(
+        self,
+        root: tk.Tk,
+        cfg: dict,
+        cfg_path: str,
+        *,
+        on_saved: Optional[Callable[[dict], None]] = None,
+        on_closed: Optional[Callable[[], None]] = None,
+    ):
+        self.root = root
+        self.cfg = copy.deepcopy(cfg)
+        self.cfg_path = cfg_path
+        self.on_saved = on_saved
+        self.on_closed = on_closed
+        self.scale = dpi_scale()
+        self._active_tab = "general"
+
+        p = self.cfg.get("popup", {}) or {}
+        self.theme_name = resolve_theme(p.get("theme", "auto"))
+        self.t = palette(self.theme_name, p.get("accent"))
+
+        self.win = tk.Toplevel(root)
+        self.win.title("划词翻译 · 设置")
+        self.win.configure(bg=self.t["bg"])
+        self.win.resizable(False, False)
+        self.win.protocol("WM_DELETE_WINDOW", self.close)
+        try:
+            self.win.wm_attributes("-topmost", True)
+        except tk.TclError:
+            pass
+
+        self._build_all()
+        self._center()
+
+    # ---------------------------------------------------------------- 工具
+
+    def _px(self, v: float) -> int:
+        return max(1, int(round(float(v) * self.scale)))
+
+    def _font(self, size: int = 10, bold: bool = False) -> tuple:
+        px = self._px(size + 1)
+        return (FONT, -px, "bold") if bold else (FONT, -px)
+
+    def _card(self, parent: tk.Widget, title: str) -> tk.Frame:
+        """带标题的分组卡片。"""
+        t = self.t
+        outer = tk.Frame(parent, bg=t["bg"])
+        outer.pack(fill="x", pady=(0, self._px(8)))
+
+        tk.Label(
+            outer, text=title, bg=t["bg"], fg=t["muted"],
+            font=self._font(9, bold=True), anchor="w",
+        ).pack(fill="x", pady=(0, self._px(4)))
+
+        card = tk.Frame(
+            outer, bg=t["bg_soft"],
+            highlightthickness=1, highlightbackground=t["border"],
+        )
+        card.pack(fill="x")
+        inner = tk.Frame(card, bg=t["bg_soft"])
+        inner.pack(fill="x", padx=self._px(14), pady=self._px(10))
+        return inner
+
+    def _row(self, parent: tk.Widget, label: str, hint: str = "") -> tk.Frame:
+        """一行设置项：左侧标题（可带说明），右侧控件容器。"""
+        t = self.t
+        row = tk.Frame(parent, bg=t["bg_soft"])
+        row.pack(fill="x", pady=self._px(2))
+
+        box = tk.Frame(row, bg=t["bg_soft"])
+        box.pack(side="left", fill="x", expand=True)
+        tk.Label(
+            box, text=label, bg=t["bg_soft"], fg=t["fg"],
+            font=self._font(9), anchor="w",
+        ).pack(anchor="w")
+        if hint:
+            tk.Label(
+                box, text=hint, bg=t["bg_soft"], fg=t["muted"],
+                font=self._font(8), anchor="w", justify="left",
+                wraplength=self._px(300),
+            ).pack(anchor="w")
+
+        right = tk.Frame(row, bg=t["bg_soft"])
+        right.pack(side="right")
+        return right
+
+    def _entry(self, parent: tk.Widget, var: tk.StringVar, width: int = 20, show: str = "") -> tk.Entry:
+        t = self.t
+        e = tk.Entry(
+            parent, textvariable=var, width=width, font=self._font(9),
+            bg=t["bg"], fg=t["fg"], insertbackground=t["fg"],
+            relief="flat", highlightthickness=1,
+            highlightbackground=t["border"], highlightcolor=t["accent"],
+        )
+        if show:
+            e.configure(show=show)
+        return e
+
+    def _radio(self, parent: tk.Widget, text: str, var: tk.StringVar, value: str) -> tk.Radiobutton:
+        t = self.t
+        return tk.Radiobutton(
+            parent, text=text, variable=var, value=value,
+            bg=t["bg_soft"], fg=t["fg"], font=self._font(9),
+            activebackground=t["bg_soft"], activeforeground=t["fg"],
+            selectcolor=t["bg"], highlightthickness=0, bd=0,
+            anchor="w", cursor="hand2",
+        )
+
+    def _check(self, parent: tk.Widget, text: str, var: tk.BooleanVar) -> tk.Checkbutton:
+        t = self.t
+        return tk.Checkbutton(
+            parent, text=text, variable=var,
+            bg=t["bg_soft"], fg=t["fg"], font=self._font(9),
+            activebackground=t["bg_soft"], activeforeground=t["fg"],
+            selectcolor=t["bg"], highlightthickness=0, bd=0,
+            anchor="w", cursor="hand2",
+        )
+
+    def _spin(self, parent: tk.Widget, var: tk.IntVar, lo: int, hi: int, width: int = 5) -> tk.Spinbox:
+        t = self.t
+        return tk.Spinbox(
+            parent, from_=lo, to=hi, textvariable=var, width=width,
+            font=self._font(9), bg=t["bg"], fg=t["fg"],
+            buttonbackground=t["bg_soft"], relief="flat",
+            highlightthickness=1, highlightbackground=t["border"],
+            insertbackground=t["fg"],
+        )
+
+    def _style_combobox(self) -> None:
+        """ttk 的 Combobox 只能靠样式改色，clam 主题下可控性最好。"""
+        t = self.t
+        style = ttk.Style(self.win)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        style.configure(
+            "TCombobox",
+            fieldbackground=t["bg"], background=t["bg_soft"],
+            foreground=t["fg"], arrowcolor=t["muted"],
+            bordercolor=t["border"], lightcolor=t["border"], darkcolor=t["border"],
+            padding=self._px(3),
+        )
+        style.map(
+            "TCombobox",
+            fieldbackground=[("readonly", t["bg"])],
+            foreground=[("readonly", t["fg"])],
+            selectbackground=[("readonly", t["bg"])],
+            selectforeground=[("readonly", t["fg"])],
+        )
+        self.win.option_add("*TCombobox*Listbox.background", t["bg"])
+        self.win.option_add("*TCombobox*Listbox.foreground", t["fg"])
+        self.win.option_add("*TCombobox*Listbox.selectBackground", t["accent_soft"])
+        self.win.option_add("*TCombobox*Listbox.selectForeground", t["fg"])
+        self.win.option_add("*TCombobox*Listbox.font", self._font(10))
+
+    # ---------------------------------------------------------------- 构建
+
+    def _build_all(self) -> None:
+        t = self.t
+        self._style_combobox()
+
+        self.body = tk.Frame(self.win, bg=t["bg"])
+        self.body.pack(fill="both", expand=True, padx=self._px(18), pady=self._px(12))
+
+        # 标题
+        head = tk.Frame(self.body, bg=t["bg"])
+        head.pack(fill="x", pady=(0, self._px(8)))
+        tk.Label(
+            head, text="划词翻译", bg=t["bg"], fg=t["fg"],
+            font=self._font(13, bold=True), anchor="w",
+        ).pack(side="left")
+        tk.Label(
+            head, text="选中文字即译", bg=t["bg"], fg=t["muted"],
+            font=self._font(8), anchor="w",
+        ).pack(side="left", padx=(self._px(8), 0), pady=(self._px(3), 0))
+
+        # 选项卡
+        tab_bar = tk.Frame(self.body, bg=t["bg"])
+        tab_bar.pack(fill="x", pady=(0, self._px(8)))
+        self._tab_labels: dict[str, tk.Label] = {}
+        self._tab_lines: dict[str, tk.Frame] = {}
+
+        for key, text in TABS:
+            holder = tk.Frame(tab_bar, bg=t["bg"])
+            holder.pack(side="left", padx=(0, self._px(16)))
+            lbl = tk.Label(
+                holder, text=text, bg=t["bg"], fg=t["muted"],
+                font=self._font(10, bold=True), cursor="hand2",
+                pady=self._px(3),
+            )
+            lbl.pack()
+            line = tk.Frame(holder, bg=t["bg"], height=self._px(2))
+            line.pack(fill="x")
+            lbl.bind("<Button-1>", lambda e, k=key: self._switch_tab(k))
+            line.bind("<Button-1>", lambda e, k=key: self._switch_tab(k))
+            self._tab_labels[key] = lbl
+            self._tab_lines[key] = line
+
+        # 页面容器：固定高度，切换时不跳
+        self.page_host = tk.Frame(self.body, bg=t["bg"], height=self._px(238))
+        self.page_host.pack(fill="both", expand=True)
+        self.page_host.pack_propagate(False)
+
+        self.pages: dict[str, tk.Frame] = {}
+        for key, _ in TABS:
+            page = tk.Frame(self.page_host, bg=t["bg"])
+            self.pages[key] = page
+
+        self._build_general(self.pages["general"])
+        self._build_engine(self.pages["engine"])
+        self._build_appearance(self.pages["look"])
+
+        # 底部
+        self._build_footer(self.body)
+
+        self._switch_tab(self._active_tab)
+
+    def _switch_tab(self, key: str) -> None:
+        self._active_tab = key
+        t = self.t
+        for page in self.pages.values():
+            page.pack_forget()
+        self.pages[key].pack(fill="both", expand=True)
+
+        for k, lbl in self._tab_labels.items():
+            if k == key:
+                lbl.configure(fg=t["accent"])
+                self._tab_lines[k].configure(bg=t["accent"])
+            else:
+                lbl.configure(fg=t["muted"])
+                self._tab_lines[k].configure(bg=t["bg"])
+
+    # ---- 常规
+
+    def _build_general(self, parent: tk.Widget) -> None:
+        inner = self._card(parent, "触发方式与目标")
+        codes = POPULAR + [c for c in LANGUAGES if c not in POPULAR]
+        self._label_map = {lang_label(c): c for c in codes}
+
+        right = self._row(inner, "默认目标语言", "拖选后自动翻译成这个语言")
+        self.var_lang = tk.StringVar(value=lang_label(self.cfg.get("target_lang", "zh-CN")))
+        ttk.Combobox(
+            right, textvariable=self.var_lang, values=list(self._label_map.keys()),
+            state="readonly", width=16, font=self._font(9),
+        ).pack()
+
+        right = self._row(inner, "触发方式")
+        tr = self.cfg.get("trigger", {}) or {}
+        self.var_trigger = tk.StringVar(value="drag" if tr.get("on_drag_select", True) else "hotkey")
+        self._radio(right, "松开鼠标自动翻译", self.var_trigger, "drag").pack(anchor="e")
+        self._radio(right, "仅按快捷键时翻译", self.var_trigger, "hotkey").pack(anchor="e")
+
+        right = self._row(inner, "双击选词", "双击一个单词也触发")
+        self.var_double = tk.BooleanVar(value=bool(tr.get("on_double_click", False)))
+        self._check(right, "启用", self.var_double).pack()
+
+        right = self._row(inner, "最短长度", "少于这个字数不翻译，过滤误触")
+        self.var_min = tk.IntVar(value=int(tr.get("min_chars", 2)))
+        self._spin(right, self.var_min, 1, 20).pack()
+
+    # ---- 引擎
+
+    def _build_engine(self, parent: tk.Widget) -> None:
+        inner = self._card(parent, "引擎与密钥")
+        spec = self.cfg.get("engine", {}) or {}
+
+        right = self._row(inner, "当前引擎", "免费引擎够用；要质量就换成大模型")
+        self.var_engine = tk.StringVar(value=(spec.get("name") or "mymemory").lower())
+        for value, text in (
+            ("mymemory", "MyMemory（免费）"),
+            ("baidu", "百度翻译（需密钥）"),
+            ("openai", "大模型（OpenAI 兼容）"),
+        ):
+            self._radio(right, text, self.var_engine, value).pack(anchor="e")
+
+        self.detail_host = tk.Frame(inner, bg=self.t["bg_soft"])
+        self.detail_host.pack(fill="x", pady=(self._px(4), 0))
+        self._render_engine_detail()
+
+        test_row = tk.Frame(inner, bg=self.t["bg_soft"])
+        test_row.pack(fill="x", pady=(self._px(8), 0))
+        self.test_btn = tk.Button(
+            test_row, text="测试连接", command=self._test_connection,
+            bg=self.t["bg"], fg=self.t["fg"], font=self._font(9),
+            activebackground=self.t["bg_hover"], activeforeground=self.t["fg"],
+            relief="flat", highlightthickness=1, highlightbackground=self.t["border"],
+            padx=self._px(10), pady=self._px(3), cursor="hand2",
+        )
+        self.test_btn.pack(side="left")
+        self.test_msg = tk.Label(
+            test_row, text="", bg=self.t["bg_soft"], fg=self.t["muted"],
+            font=self._font(8), anchor="w", justify="left",
+            wraplength=self._px(320),
+        )
+        self.test_msg.pack(side="left", padx=(self._px(10), 0))
+
+    def _render_engine_detail(self, *_args) -> None:
+        for child in self.detail_host.winfo_children():
+            child.destroy()
+
+        t = self.t
+        spec = self.cfg.get("engine", {}) or {}
+        name = self.var_engine.get()
+        self._detail_vars: dict[str, tuple[tk.StringVar, str]] = {}
+
+        def field(label: str, value: str, key: str, group: str, show: str = "") -> None:
+            var = tk.StringVar(value=str(value or ""))
+            row = tk.Frame(self.detail_host, bg=t["bg_soft"])
+            row.pack(fill="x", pady=self._px(1))
+            tk.Label(
+                row, text=label, width=10, anchor="w", bg=t["bg_soft"],
+                fg=t["muted"], font=self._font(8),
+            ).pack(side="left")
+            self._entry(row, var, width=26, show=show).pack(side="left", fill="x", expand=True)
+            self._detail_vars[key] = (var, group)
+
+        if name == "mymemory":
+            field("联系邮箱", (spec.get("mymemory", {}) or {}).get("email", ""), "email", "mymemory")
+            tk.Label(
+                self.detail_host, text="填邮箱可提高每日免费额度，非必填。",
+                bg=t["bg_soft"], fg=t["muted"], font=self._font(8), anchor="w",
+            ).pack(fill="x")
+        elif name == "baidu":
+            sub = spec.get("baidu", {}) or {}
+            field("APP ID", sub.get("appid", ""), "appid", "baidu")
+            field("密钥", sub.get("secret", ""), "secret", "baidu", show="*")
+        else:
+            sub = spec.get("openai", {}) or {}
+            field("接口地址", sub.get("base_url", ""), "base_url", "openai")
+            field("模型名", sub.get("model", ""), "model", "openai")
+            field("API Key", sub.get("api_key", ""), "api_key", "openai", show="*")
+
+        self.win.after_idle(self._bind_engine_radios)
+
+    def _bind_engine_radios(self) -> None:
+        """引擎单选切换后要重画参数区；radiobutton 的 command 在这里统一挂。"""
+
+        def on_change() -> None:
+            self._render_engine_detail()
+
+        def walk(w: tk.Widget) -> None:
+            for c in w.winfo_children():
+                if isinstance(c, tk.Radiobutton) and str(c.cget("variable")) == str(self.var_engine):
+                    c.configure(command=on_change)
+                walk(c)
+
+        if self.win.winfo_exists():
+            walk(self.win)
+
+    # ---- 外观
+
+    def _build_appearance(self, parent: tk.Widget) -> None:
+        inner = self._card(parent, "配色与浮窗")
+        p = self.cfg.get("popup", {}) or {}
+
+        right = self._row(inner, "配色")
+        cur = (p.get("theme") or "auto")
+        self.var_theme = tk.StringVar(value=cur if cur in ("auto", "light", "dark") else "auto")
+        for value, text in (("auto", "跟随系统"), ("light", "浅色"), ("dark", "深色")):
+            self._radio(right, text, self.var_theme, value).pack(anchor="e")
+
+        right = self._row(inner, "强调色")
+        self.var_accent = tk.StringVar(value=p.get("accent", ""))
+        sw = tk.Frame(right, bg=self.t["bg_soft"])
+        sw.pack()
+        current = (p.get("accent") or self.t["accent"]).lower()
+        for color in ACCENTS:
+            b = tk.Frame(
+                sw, bg=color, width=self._px(15), height=self._px(15),
+                highlightthickness=2,
+                highlightbackground=(self.t["fg"] if color.lower() == current else color),
+                cursor="hand2",
+            )
+            b.pack(side="left", padx=self._px(3))
+            b.pack_propagate(False)
+            b.bind("<Button-1>", lambda e, c=color: self._pick_accent(c))
+
+        right = self._row(inner, "浮窗宽度", "逻辑像素，会按屏幕缩放放大")
+        self.var_width = tk.IntVar(value=int(p.get("width", 400)))
+        self._spin(right, self.var_width, 260, 720, width=6).pack()
+
+        right = self._row(inner, "正文字号", "译文大小；原文固定小一号")
+        self.var_fsize = tk.IntVar(value=int(p.get("result_font_size", 11)))
+        self._spin(right, self.var_fsize, 9, 18).pack()
+
+        right = self._row(inner, "自动收起", "鼠标移开后多少秒消失，0 表示不消失")
+        self.var_hide = tk.IntVar(value=int(p.get("auto_hide_sec", 9)))
+        self._spin(right, self.var_hide, 0, 60).pack()
+
+        # 三个开关并排放，省一行高度
+        switches = tk.Frame(inner, bg=self.t["bg_soft"])
+        switches.pack(fill="x", pady=(self._px(2), 0))
+        self.var_origin = tk.BooleanVar(value=bool(p.get("show_origin", True)))
+        self.var_fade = tk.BooleanVar(value=bool(p.get("fade", True)))
+        self.var_err = tk.BooleanVar(
+            value=bool((self.cfg.get("ui") or {}).get("show_error_detail", True))
+        )
+        self._check(switches, "原文预览", self.var_origin).pack(side="left")
+        self._check(switches, "淡入动效", self.var_fade).pack(side="left", padx=(self._px(14), 0))
+        self._check(switches, "失败原因", self.var_err).pack(side="left", padx=(self._px(14), 0))
+
+    def _pick_accent(self, color: str) -> None:
+        # 先把当前表单里的其它改动固化回 cfg，否则重建会把没保存的编辑全丢掉
+        self.var_accent.set(color)
+        self._collect_into(self.cfg)
+        self.cfg.setdefault("popup", {})["accent"] = color
+        self._rebuild_window()
+
+    # ---- 底部
+
+    def _build_footer(self, parent: tk.Widget) -> None:
+        t = self.t
+        bar = tk.Frame(parent, bg=t["bg"])
+        bar.pack(fill="x", pady=(self._px(10), 0))
+
+        tk.Button(
+            bar, text="保存并生效", command=self._save,
+            bg=t["accent"], fg=t["on_accent"], font=self._font(9, bold=True),
+            activebackground=t["accent_hover"], activeforeground=t["on_accent"],
+            relief="flat", padx=self._px(16), pady=self._px(5), cursor="hand2",
+        ).pack(side="right")
+
+        tk.Button(
+            bar, text="取消", command=self.close,
+            bg=t["bg_soft"], fg=t["fg"], font=self._font(9),
+            activebackground=t["bg_hover"], activeforeground=t["fg"],
+            relief="flat", padx=self._px(14), pady=self._px(5), cursor="hand2",
+            highlightthickness=1, highlightbackground=t["border"],
+        ).pack(side="right", padx=(0, self._px(8)))
+
+        tk.Button(
+            bar, text="恢复默认", command=self._reset,
+            bg=t["bg"], fg=t["muted"], font=self._font(8),
+            activebackground=t["bg_hover"], activeforeground=t["fg"],
+            relief="flat", padx=self._px(10), pady=self._px(5), cursor="hand2",
+        ).pack(side="left")
+
+        tk.Label(
+            bar, text="快捷键在 config.json 的 hotkeys 段修改", bg=t["bg"],
+            fg=t["muted"], font=self._font(8), anchor="w",
+        ).pack(side="left", padx=(self._px(10), 0))
+
+    # ---------------------------------------------------------------- 测试
+
+    def _test_connection(self) -> None:
+        from translator import build_engine
+
+        tmp = self._collect_into(copy.deepcopy(self.cfg))
+        target = tmp.get("target_lang", "zh-CN")
+        sample = ("Hello, this is a connection test."
+                  if target != "en" else "你好，这是一次连接测试。")
+
+        self.test_btn.configure(state="disabled", text="测试中…")
+        self.test_msg.configure(text="正在请求…", fg=self.t["muted"])
+
+        def work() -> None:
+            try:
+                engine = build_engine(tmp)
+                result = engine.translate(sample, target)
+                msg, ok = f"成功：{result.text[:36]}", True
+            except Exception as e:
+                msg, ok = f"失败：{e}", False
+            self.win.after(0, lambda: self._test_done(msg, ok))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _test_done(self, msg: str, ok: bool) -> None:
+        try:
+            if not self.win.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        self.test_btn.configure(state="normal", text="测试连接")
+        self.test_msg.configure(text=msg, fg=self.t["ok"] if ok else self.t["error"])
+
+    # ---------------------------------------------------------------- 收集 / 保存
+
+    def _collect_into(self, cfg: dict) -> dict:
+        """把界面上的值写进 cfg 副本。"""
+        label = self.var_lang.get()
+        cfg["target_lang"] = self._label_map.get(label, cfg.get("target_lang", "zh-CN"))
+
+        tr = cfg.setdefault("trigger", {})
+        tr["on_drag_select"] = self.var_trigger.get() == "drag"
+        tr["on_double_click"] = bool(self.var_double.get())
+        tr["min_chars"] = max(1, int(self.var_min.get()))
+
+        pop = cfg.setdefault("popup", {})
+        pop["theme"] = self.var_theme.get()
+        pop["width"] = int(self.var_width.get())
+        pop["result_font_size"] = int(self.var_fsize.get())
+        pop["origin_font_size"] = max(8, int(self.var_fsize.get()) - 2)
+        pop["auto_hide_sec"] = int(self.var_hide.get())
+        pop["show_origin"] = bool(self.var_origin.get())
+        pop["fade"] = bool(self.var_fade.get())
+        if self.var_accent.get():
+            pop["accent"] = self.var_accent.get()
+
+        cfg.setdefault("ui", {})["show_error_detail"] = bool(self.var_err.get())
+
+        spec = cfg.setdefault("engine", {})
+        spec["name"] = self.var_engine.get()
+        for key, (var, group) in getattr(self, "_detail_vars", {}).items():
+            spec.setdefault(group, {})[key] = var.get().strip()
+
+        return cfg
+
+    def _save(self) -> None:
+        new_cfg = self._collect_into(copy.deepcopy(self.cfg))
+
+        name = new_cfg["engine"]["name"]
+        if name == "baidu" and not (
+            new_cfg["engine"].get("baidu", {}).get("appid")
+            and new_cfg["engine"].get("baidu", {}).get("secret")
+        ):
+            self.test_msg.configure(text="百度引擎缺少 APP ID 或密钥，翻译会失败", fg=self.t["error"])
+            return
+        if name == "openai" and not new_cfg["engine"].get("openai", {}).get("api_key"):
+            self.test_msg.configure(text="大模型引擎缺少 API Key，翻译会失败", fg=self.t["error"])
+            return
+
+        try:
+            with open(self.cfg_path, "w", encoding="utf-8") as f:
+                json.dump(new_cfg, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            self.test_msg.configure(text=f"写入配置失败：{e}", fg=self.t["error"])
+            return
+
+        self.cfg = new_cfg
+        if self.on_saved:
+            try:
+                self.on_saved(copy.deepcopy(new_cfg))
+            except Exception:
+                pass
+        self.close()
+
+    def _reset(self) -> None:
+        """把表单恢复到出厂值（不写盘，仍需点保存）。"""
+        self.var_lang.set(lang_label("zh-CN"))
+        self.var_trigger.set("drag")
+        self.var_double.set(False)
+        self.var_min.set(2)
+        self.var_engine.set("mymemory")
+        self.var_theme.set("auto")
+        self.var_accent.set("")
+        self.var_width.set(400)
+        self.var_fsize.set(11)
+        self.var_hide.set(9)
+        self.var_origin.set(True)
+        self.var_fade.set(True)
+        self.var_err.set(True)
+        self._render_engine_detail()
+
+    # ---------------------------------------------------------------- 窗口
+
+    def _center(self) -> None:
+        self.win.update_idletasks()
+        w = self._px(560)
+        h = max(self.win.winfo_reqheight(), self._px(400))
+
+        sw, sh = self.win.winfo_screenwidth(), self.win.winfo_screenheight()
+        if h > sh - self._px(40):
+            h = sh - self._px(40)
+
+        x = max(0, (sw - w) // 2)
+        y = max(0, (sh - h) // 3)
+        self.win.geometry(f"{w}x{h}+{x}+{y}")
+
+    def _rebuild_window(self) -> None:
+        """改强调色后整套重画：颜色写死在控件上，重建最省事。"""
+        geo = self.win.geometry()
+        for child in self.win.winfo_children():
+            child.destroy()
+
+        self.theme_name = resolve_theme(
+            (self.cfg.get("popup", {}) or {}).get("theme", "auto")
+        )
+        self.t = palette(self.theme_name, (self.cfg.get("popup", {}) or {}).get("accent"))
+        self.win.configure(bg=self.t["bg"])
+        self._build_all()
+        try:
+            self.win.geometry(geo)
+        except tk.TclError:
+            pass
+
+    def close(self) -> None:
+        try:
+            self.win.destroy()
+        except tk.TclError:
+            pass
+        if self.on_closed:
+            try:
+                self.on_closed()
+            except Exception:
+                pass
+
+    def focus(self) -> None:
+        try:
+            self.win.deiconify()
+            self.win.lift()
+            self.win.focus_force()
+        except tk.TclError:
+            pass

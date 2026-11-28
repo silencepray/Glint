@@ -1,0 +1,945 @@
+# -*- coding: utf-8 -*-
+"""
+划词翻译器 —— 主程序
+=====================
+
+架构（四层，层间只通过明确接口通信）：
+
+    监听层  pynput 全局鼠标/键盘钩子        → 只产出"意图事件"，不碰 UI
+    取词层  capturer.SelectionCapturer     → UIA 优先，Ctrl+C + 剪贴板兜底
+    翻译层  translator.build_engine        → 可插拔引擎 + 缓存
+    展示层  popup.Popup                    → 无边框置顶浮窗，不抢焦点
+    设置层  settings.SettingsWindow        → 可视化配置，保存即热重载
+    托盘    pystray                        → 常驻后台，不占终端窗口
+
+三条线程纪律，决定了下面所有代码的写法：
+
+    1. **tkinter 只能在主线程碰。**
+       监听器、取词、翻译、托盘都在别的线程，所以一切都要经 queue 回到主线程。
+       （root.after 也不能跨线程调用，Tcl 解释器不是线程安全的。）
+
+    2. **慢操作绝不进主线程。**
+       取词要等 260ms 超时、翻译要走网络，全部丢给单线程池。
+       用 1 个 worker 而不是多个：剪贴板是全局独占资源，并发取词会互相打架。
+
+    3. **请求要能作废。**
+       每次触发分配一个自增 rid，结果回填时校验 rid。
+       否则用户连续划两段，先发的慢请求会盖掉后发的结果。
+
+启动：
+    python run.py            常驻后台，托盘图标
+    python run.py --settings 直接打开设置窗口
+
+快捷键：Ctrl+Alt+T 中文 / E 英文 / J 日文 / S 设置 / R 重载 / Q 退出
+"""
+
+from __future__ import annotations
+
+import ctypes
+import functools
+import json
+import logging
+import os
+import queue
+import sys
+import threading
+import time
+import tkinter as tk
+from concurrent.futures import ThreadPoolExecutor
+from typing import Optional
+
+from translator import build_engine, detect_lang
+
+# 打包成 exe 后 __file__ 指向临时解压目录，配置和日志必须放在 exe 旁边
+if getattr(sys, "frozen", False):
+    BASE_DIR = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
+LOG_PATH = os.path.join(BASE_DIR, "translator.log")
+
+DEFAULT_CONFIG: dict = {
+    "target_lang": "zh-CN",
+    "trigger": {
+        "on_drag_select": True,
+        "on_double_click": False,
+        "debounce_ms": 420,
+        "min_chars": 2,
+        "max_chars": 5000,
+        "dedupe_ms": 600,
+    },
+    "hotkeys": {
+        "zh-CN": "<ctrl>+<alt>+t",
+        "en": "<ctrl>+<alt>+e",
+        "ja": "<ctrl>+<alt>+j",
+        "settings": "<ctrl>+<alt>+s",
+        "reload": "<ctrl>+<alt>+r",
+        "quit": "<ctrl>+<alt>+q",
+    },
+    "capture": {
+        "prefer_uia": True,
+        "restore_clipboard": True,
+        "copy_timeout_ms": 260,
+        "ignore_processes": ["explorer.exe", "SearchHost.exe"],
+    },
+    "engine": {
+        "name": "mymemory",
+        "mymemory": {"email": ""},
+        "openai": {
+            "base_url": "https://ark.cn-beijing.volces.com/api/v3",
+            "api_key": "",
+            "model": "",
+            "temperature": 0.0,
+        },
+        "baidu": {"appid": "", "secret": ""},
+    },
+    "popup": {
+        "theme": "auto",
+        "accent": "",
+        "auto_hide_sec": 9,
+        "offset_x": 18,
+        "offset_y": 22,
+        "width": 400,
+        "max_height": 340,
+        "fade": True,
+        "show_origin": True,
+        "font": "Microsoft YaHei UI",
+        "origin_font_size": 9,
+        "result_font_size": 11,
+    },
+    "ui": {"tray": True, "show_error_detail": True},
+}
+
+
+# --------------------------------------------------------------------------
+# 进程级准备
+# --------------------------------------------------------------------------
+
+
+def set_dpi_awareness() -> None:
+    """
+    必须在创建任何窗口之前调用。
+
+    不做这一步，在 125%/150% 缩放的屏幕上，窗口会被系统位图拉伸，
+    字会糊；而且 pynput 拿到的鼠标坐标和 tkinter 的坐标会对不上。
+    """
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # PROCESS_PER_MONITOR_DPI_AWARE
+        return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+def single_instance() -> bool:
+    """同名互斥量防止重复启动（两个实例会抢剪贴板和同一套热键）。"""
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+        kernel32.CreateMutexW.restype = ctypes.c_void_p
+        handle = kernel32.CreateMutexW(None, False, "Local\\DoubaoSelectionTranslator")
+        if not handle:
+            return True
+        # ERROR_ALREADY_EXISTS = 183
+        return ctypes.get_last_error() != 183
+    except Exception:
+        return True
+
+
+def deep_merge(base: dict, override: dict) -> dict:
+    out = dict(base)
+    for k, v in (override or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = deep_merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def ensure_config() -> None:
+    """首次运行（尤其是 exe 首次运行）时，把默认配置落盘，方便用户改。"""
+    if os.path.exists(CONFIG_PATH):
+        return
+    try:
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(DEFAULT_CONFIG, f, ensure_ascii=False, indent=2)
+        logging.info("已生成默认配置：%s", CONFIG_PATH)
+    except Exception as e:
+        logging.warning("生成默认配置失败：%s", e)
+
+
+def load_config() -> dict:
+    cfg = DEFAULT_CONFIG
+    if os.path.exists(CONFIG_PATH):
+        try:
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                cfg = deep_merge(DEFAULT_CONFIG, json.load(f))
+        except Exception as e:
+            logging.warning("读取配置失败，使用默认配置：%s", e)
+    return cfg
+
+
+# --------------------------------------------------------------------------
+# 主应用
+# --------------------------------------------------------------------------
+
+
+class App:
+    def __init__(self):
+        from capturer import SelectionCapturer
+        from popup import Popup
+
+        self.cfg = load_config()
+        self.events: "queue.Queue[dict]" = queue.Queue()
+        self._seq = 0
+        self._pending: dict[int, dict] = {}
+
+        self._last_text: Optional[str] = None
+        self._last_text_time = 0.0
+
+        # 监听线程要判断"鼠标是不是压在我们自己的浮窗上"，
+        # 但不能跨线程读 tk 的几何信息，所以主线程维护一份矩形缓存
+        self._rect = (0, 0, 0, 0)
+        self._popup_visible = False
+
+        self._press = {"x": 0, "y": 0, "t": 0.0, "boxed": False}
+        self._last_release = {"x": 0, "y": 0, "t": 0.0}
+
+        # 设置窗口打开期间暂停划词，避免在设置里拖滚动条被当成划词
+        self.suspended = False
+        self.paused = False
+        self.settings_win = None
+        self.tray = None
+
+        self.root = tk.Tk()
+        self.root.withdraw()
+
+        self.popup = Popup(self.root, self.cfg)
+        self.engine = build_engine(self.cfg)
+        self.capturer = SelectionCapturer(self.cfg)
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="worker")
+
+        self._listeners: list = []
+        self._hotkey_obj = None
+        self._running = True
+        self._polling = False
+
+    # ------------------------------------------------------------ 监听层
+
+    def start_listeners(self) -> None:
+        from pynput import keyboard, mouse
+
+        ml = mouse.Listener(on_click=self._on_click)
+        ml.daemon = True
+        ml.start()
+        self._listeners.append(ml)
+
+        # Esc 关闭浮窗（只在浮窗可见时才理会，不抢占别的程序的 Esc）
+        kl = keyboard.Listener(on_press=self._on_key)
+        kl.daemon = True
+        kl.start()
+        self._listeners.append(kl)
+
+        hotkeys = self._build_hotkey_map()
+        if hotkeys:
+            try:
+                from hotkeys import HotkeyListener
+
+                self._hotkey_obj = HotkeyListener(hotkeys)
+                self._hotkey_obj.start()
+                logging.info("已注册热键：%s", "、".join(self._hotkey_obj.combos))
+            except Exception:
+                logging.exception("注册热键失败")
+
+    def _build_hotkey_map(self) -> dict:
+        spec = self.cfg.get("hotkeys", {}) or {}
+        mapping: dict[str, callable] = {}
+        for key, combo in spec.items():
+            if key.startswith("_") or not isinstance(combo, str) or not combo.strip():
+                continue
+            if key == "quit":
+                mapping[combo] = self._hot_quit
+            elif key == "reload":
+                mapping[combo] = self._hot_reload
+            elif key == "settings":
+                mapping[combo] = self._hot_settings
+            else:
+                mapping[combo] = functools.partial(self._hot_translate, key)
+        return mapping
+
+    # ---- 以下回调都运行在 pynput 的监听线程，只能往队列里塞事件 ----
+
+    def _in_rect(self, x: int, y: int) -> bool:
+        if not self._popup_visible:
+            return False
+        x0, y0, x1, y1 = self._rect
+        return x0 <= x <= x1 and y0 <= y <= y1
+
+    def _on_click(self, x, y, button, pressed) -> None:
+        try:
+            from pynput.mouse import Button
+
+            if button != Button.left:
+                return
+            x, y = int(x), int(y)
+            now = time.monotonic()
+
+            if pressed:
+                self._press.update(x=x, y=y, t=now, boxed=self._in_rect(x, y))
+                return
+
+            prev = dict(self._last_release)
+            px, py, pt = self._press["x"], self._press["y"], self._press["t"]
+            moved = abs(x - px) > 6 or abs(y - py) > 6
+            duration = now - pt
+
+            # 先把状态记下来再判断，暂停/挂起期间状态才不会错乱
+            self._last_release.update(x=x, y=y, t=now)
+
+            if self.suspended or self.paused:
+                return
+
+            # 在浮窗上按下（拖窗口、选译文）——整段交互都不该触发翻译
+            if self._press["boxed"] or self._in_rect(x, y):
+                return
+
+            if moved and duration > 0.06:
+                if self.cfg["trigger"].get("on_drag_select", True):
+                    delay = int(self.cfg["trigger"].get("debounce_ms", 420)) / 1000.0
+                    self.events.put({
+                        "kind": "trigger", "x": x, "y": y,
+                        "target": self.cfg.get("target_lang", "zh-CN"),
+                        "instant": False, "due": now + delay,
+                    })
+            elif self.cfg["trigger"].get("on_double_click", False):
+                if (now - prev["t"] < 0.35 and abs(x - prev["x"]) < 6
+                        and abs(y - prev["y"]) < 6):
+                    delay = int(self.cfg["trigger"].get("debounce_ms", 420)) / 1000.0
+                    self.events.put({
+                        "kind": "trigger", "x": x, "y": y,
+                        "target": self.cfg.get("target_lang", "zh-CN"),
+                        "instant": False, "due": now + delay,
+                    })
+        except Exception:
+            logging.exception("on_click")
+
+    def _on_key(self, key) -> None:
+        try:
+            from pynput.keyboard import Key
+
+            if key == Key.esc and self._popup_visible:
+                self.events.put({"kind": "hide"})
+        except Exception:
+            pass
+
+    def _hot_translate(self, target_lang: str) -> None:
+        from pynput import mouse as pm
+
+        try:
+            x, y = pm.Controller().position
+            self.events.put({
+                "kind": "trigger", "x": int(x), "y": int(y),
+                "target": target_lang, "instant": True, "due": time.monotonic(),
+            })
+        except Exception:
+            logging.exception("hotkey")
+
+    def _hot_reload(self) -> None:
+        self.events.put({"kind": "reload"})
+
+    def _hot_settings(self) -> None:
+        self.events.put({"kind": "settings"})
+
+    def _hot_quit(self) -> None:
+        self.events.put({"kind": "quit"})
+
+    # ------------------------------------------------------------ 调度
+
+    def _next_id(self) -> int:
+        self._seq += 1
+        return self._seq
+
+    def _handle(self, ev: dict) -> None:
+        kind = ev.get("kind")
+
+        if kind == "hide":
+            self.popup.hide()
+        elif kind == "quit":
+            self._shutdown()
+        elif kind == "reload":
+            self._reload()
+        elif kind == "settings":
+            self._open_settings()
+        elif kind == "toggle_pause":
+            self._toggle_pause()
+        elif kind == "trigger":
+            self._start(ev["x"], ev["y"], ev["target"], ev["instant"])
+        elif kind == "empty":
+            self._on_empty(ev)
+        elif kind == "grabbed":
+            self._on_grabbed(ev)
+        elif kind == "done":
+            self._on_done(ev)
+        elif kind == "error":
+            self._on_error(ev)
+        else:
+            logging.warning("未知事件：%s", kind)
+
+    def _start(self, x: int, y: int, target: str, instant: bool) -> None:
+        if self.paused:
+            return
+        if self.popup.is_point_inside(x, y):
+            logging.info("跳过：触发点在浮窗内 (%s,%s)", x, y)
+            return
+
+        logging.info("触发翻译 (%s,%s) -> %s instant=%s", x, y, target, instant)
+        rid = self._next_id()
+        self._pending[rid] = {"anchor": (x, y), "target": target, "instant": instant}
+
+        # 这里故意不先弹浮窗。
+        # 浮窗会盖在鼠标位置的右下方，而取词点就是鼠标位置：UIA 的
+        # ControlFromPoint 会直接命中浮窗自己（tk 控件没有 TextPattern），
+        # 同时浮窗一显示就把前台焦点从用户正在选词的窗口上拿走，
+        # Ctrl+C 兜底也就复制不到东西。两个通道会一起废掉。
+        # 所以先取词，取到了再由 _on_grabbed 弹出加载态。
+        self.executor.submit(self._grab_and_translate, rid, x, y, target)
+
+    def _grab_and_translate(self, rid: int, x: int, y: int, target: str) -> None:
+        """worker 线程：取词 → 翻译。只往队列里放结果。"""
+        try:
+            grab = self.capturer.grab(x, y)
+            if grab is None or not grab.text:
+                self.events.put({"kind": "empty", "rid": rid})
+                return
+
+            text = grab.text
+            if len(text) < self.cfg["trigger"].get("min_chars", 2):
+                self.events.put({"kind": "empty", "rid": rid})
+                return
+
+            self.events.put({
+                "kind": "grabbed", "rid": rid, "text": text, "method": grab.method,
+            })
+
+            try:
+                result = self.engine.translate(text, target)
+                self.events.put({"kind": "done", "rid": rid, "result": result})
+            except Exception as e:
+                from translator import TranslationError
+
+                if isinstance(e, TranslationError):
+                    msg = str(e)
+                else:
+                    logging.exception("translate")
+                    msg = f"翻译异常：{e}"
+                self.events.put({"kind": "error", "rid": rid, "msg": msg})
+        except Exception as e:
+            logging.exception("grab")
+            self.events.put({"kind": "empty", "rid": rid, "err": str(e)})
+
+    # ------------------------------------------------------------ 结果回填（主线程）
+
+    def _on_empty(self, ev: dict) -> None:
+        rid = ev["rid"]
+        pending = self._pending.pop(rid, None)
+        err = (ev.get("err") or "").strip()
+        logging.info("取词为空 rid=%s err=%s", rid, err or "(无)")
+
+        # 只有当前面的请求确实是"我们这次"才隐藏，别误关别人的窗
+        if self.popup.request_id == rid and self.popup.visible:
+            self.popup.hide()
+            return
+
+        # 热键是用户的明确指令，取不到词必须回一句，
+        # 否则用户分不清是快捷键没生效，还是根本没选中文字
+        if pending is not None and pending.get("instant"):
+            if err and self.cfg.get("ui", {}).get("show_error_detail", True):
+                msg = f"取词失败：{err}"
+            else:
+                msg = "没取到选中的文字"
+            self.popup.show("", pending["target"], pending["anchor"], error=msg, rid=rid)
+
+    def _on_grabbed(self, ev: dict) -> None:
+        rid = ev["rid"]
+        pending = self._pending.get(rid)
+        if pending is None:
+            return
+
+        text = ev["text"]
+        now = time.monotonic()
+        logging.info("取词成功 rid=%s method=%s len=%s", rid, ev.get("method"), len(text))
+
+        # 去重：拖选释放后鼠标再动一下，会重复触发同一段文字
+        dedupe = self.cfg["trigger"].get("dedupe_ms", 600) / 1000.0
+        if (not pending["instant"] and self._last_text == text
+                and now - self._last_text_time < dedupe):
+            return
+        self._last_text, self._last_text_time = text, now
+        pending["text"] = text   # 结果回填时要用，不能依赖全局 _last_text
+
+        src = detect_lang(text)
+
+        if pending["instant"] and self.popup.request_id == rid:
+            self.popup.update_origin(rid, text, pending["target"], src)
+        else:
+            self.popup.show(
+                text, pending["target"], pending["anchor"],
+                loading=True, source_lang=src, rid=rid,
+            )
+
+    def _on_done(self, ev: dict) -> None:
+        rid = ev["rid"]
+        pending = self._pending.pop(rid, None)
+        if pending is None:
+            return
+
+        result = ev["result"]
+        # 源语言和目标语言相同时，引擎是按"原样返回"处理的。
+        # 如果不解释一句，用户看到译文和原文一模一样，会以为程序坏了。
+        notice = ""
+        if result.source_lang == result.target_lang:
+            from langs import lang_name
+
+            notice = f"原文已经是{lang_name(result.target_lang)}，无需翻译"
+
+        self.popup.update_in_place(
+            rid, pending["target"], pending.get("text", ""), result=result, notice=notice,
+        )
+
+    def _on_error(self, ev: dict) -> None:
+        rid = ev["rid"]
+        pending = self._pending.pop(rid, None)
+        if pending is None:
+            return
+        msg = (ev.get("msg") or "翻译失败").strip()
+        logging.warning("翻译失败 rid=%s: %s", rid, msg)
+
+        if self.popup.request_id == rid and self.popup.visible:
+            self.popup.update_in_place(
+                rid, pending["target"], pending.get("text", ""), error=msg,
+            )
+            return
+
+        # 浮窗可能已经被关掉了。翻译失败不能静默，重新给一次反馈。
+        self.popup.show(
+            pending.get("text", ""), pending["target"], pending["anchor"],
+            error=msg, rid=rid,
+        )
+
+    # ------------------------------------------------------------ 设置
+
+    def _open_settings(self) -> None:
+        if self.settings_win is not None:
+            try:
+                if self.settings_win.win.winfo_exists():
+                    self.settings_win.focus()
+                    return
+            except tk.TclError:
+                pass
+
+        from settings import SettingsWindow
+
+        self.suspended = True
+        try:
+            self.settings_win = SettingsWindow(
+                self.root, self.cfg, CONFIG_PATH,
+                on_saved=self._on_settings_saved,
+                on_closed=self._on_settings_closed,
+            )
+        except Exception:
+            self.suspended = False
+            logging.exception("打开设置窗口失败")
+
+    def _on_settings_saved(self, new_cfg: dict) -> None:
+        """设置保存后立即生效，不用重启。"""
+        from capturer import SelectionCapturer
+
+        logging.info("应用新设置")
+        self.cfg = new_cfg
+        try:
+            self.engine = build_engine(self.cfg)
+        except Exception:
+            logging.exception("重建引擎失败")
+        try:
+            self.capturer = SelectionCapturer(self.cfg)
+        except Exception:
+            logging.exception("重建取词器失败")
+
+        try:
+            self.popup.refresh_theme(self.cfg)
+        except Exception:
+            logging.exception("刷新浮窗主题失败")
+
+        self._last_text = None
+        x, y = self.root.winfo_pointerxy()
+        self.popup.show(
+            "", self.cfg.get("target_lang", "zh-CN"), (x, y), notice="设置已保存",
+        )
+
+    def _on_settings_closed(self) -> None:
+        self.suspended = False
+        self.settings_win = None
+
+    def _toggle_pause(self) -> None:
+        self.paused = not self.paused
+        logging.info("划词已%s", "暂停" if self.paused else "恢复")
+        if self.tray is not None:
+            try:
+                self.tray.update_menu()
+            except Exception:
+                pass
+        if self.paused and self.popup.visible:
+            self.popup.hide()
+
+    # ------------------------------------------------------------ 托盘
+
+    def _make_icon(self, size: int = 64):
+        """运行时现画图标，省得打包时还要带资源文件。"""
+        from PIL import Image, ImageDraw, ImageFont
+
+        img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        d.rounded_rectangle(
+            [1, 1, size - 2, size - 2], radius=int(size * 0.24),
+            fill=(47, 111, 235, 255),
+        )
+
+        font = None
+        for path in (
+            r"C:\Windows\Fonts\msyhbd.ttc",
+            r"C:\Windows\Fonts\msyh.ttc",
+            r"C:\Windows\Fonts\simhei.ttf",
+        ):
+            try:
+                font = ImageFont.truetype(path, int(size * 0.62))
+                break
+            except Exception:
+                continue
+
+        if font is not None:
+            d.text((size / 2, size / 2 - 1), "译", font=font, fill=(255, 255, 255, 255),
+                   anchor="mm")
+        else:
+            # 没有中文字体时退化成两个箭头，仍能认出来
+            d.line([(size * 0.25, size * 0.42), (size * 0.75, size * 0.42)],
+                   fill="white", width=int(size * 0.09))
+            d.line([(size * 0.25, size * 0.62), (size * 0.75, size * 0.62)],
+                   fill="white", width=int(size * 0.09))
+        return img
+
+    def start_tray(self) -> None:
+        if not (self.cfg.get("ui", {}) or {}).get("tray", True):
+            return
+        try:
+            import pystray
+        except Exception as e:
+            logging.warning("托盘不可用（%s），程序仍在后台运行", e)
+            return
+
+        try:
+            image = self._make_icon()
+        except Exception:
+            logging.exception("生成托盘图标失败")
+            image = None
+
+        menu = pystray.Menu(
+            pystray.MenuItem(
+                "打开设置…", lambda *a: self.events.put({"kind": "settings"}), default=True,
+            ),
+            pystray.MenuItem(
+                lambda item: "恢复划词" if self.paused else "暂停划词",
+                lambda *a: self.events.put({"kind": "toggle_pause"}),
+            ),
+            pystray.MenuItem("打开配置目录", lambda *a: self._open_config_dir()),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("退出", lambda *a: self.events.put({"kind": "quit"}))
+        )
+
+        try:
+            self.tray = pystray.Icon("doubao_translator", image, "划词翻译", menu)
+            threading.Thread(target=self.tray.run, daemon=True, name="tray").start()
+        except Exception:
+            logging.exception("启动托盘失败")
+            self.tray = None
+
+    def _open_config_dir(self) -> None:
+        try:
+            os.startfile(BASE_DIR)
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------ 维护
+
+    def _refresh_rect(self) -> None:
+        self._popup_visible = self.popup.visible
+        if self.popup.visible and self.popup.win is not None:
+            try:
+                x0 = self.popup.win.winfo_rootx()
+                y0 = self.popup.win.winfo_rooty()
+                self._rect = (x0, y0, x0 + self.popup.win.winfo_width(),
+                              y0 + self.popup.win.winfo_height())
+            except Exception:
+                self._rect = (0, 0, 0, 0)
+
+    def _reload(self) -> None:
+        from capturer import SelectionCapturer
+
+        logging.info("重载配置")
+        self.cfg = load_config()
+        try:
+            self.engine = build_engine(self.cfg)
+            self.capturer = SelectionCapturer(self.cfg)
+            self.popup.refresh_theme(self.cfg)
+            ok = True
+            msg = "配置已重载（热键需重启程序）"
+        except Exception as e:
+            ok = False
+            msg = f"配置重载失败：{e}"
+        x, y = self.root.winfo_pointerxy()
+        self.popup.show(
+            "", self.cfg.get("target_lang", "zh-CN"), (x, y),
+            notice=msg, error="" if ok else msg,
+        )
+
+    def _shutdown(self) -> None:
+        logging.info("退出")
+        self._running = False
+        for l in self._listeners:
+            try:
+                l.stop()
+            except Exception:
+                pass
+        if self._hotkey_obj is not None:
+            try:
+                self._hotkey_obj.stop()
+            except Exception:
+                pass
+        if self.tray is not None:
+            try:
+                self.tray.stop()
+            except Exception:
+                pass
+        self.executor.shutdown(wait=False, cancel_futures=True)
+        try:
+            self.root.quit()
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------ 主循环
+
+    def _poll(self) -> None:
+        # 防重入：popup 排尺寸时会调 root.update()，主循环可能被再次触发
+        if self._polling:
+            return
+        self._polling = True
+        try:
+            deadline = time.monotonic() + 0.028   # 这一轮最多干 28ms，别饿死 UI
+            while time.monotonic() < deadline:
+                try:
+                    ev = self.events.get_nowait()
+                except queue.Empty:
+                    break
+
+                due = ev.get("due")
+                if due is not None and due > time.monotonic():
+                    # 还没到点的（比如拖选后的 debounce），排个定时再来
+                    delay = int((due - time.monotonic()) * 1000)
+                    self.root.after(max(1, delay), functools.partial(self._handle, ev))
+                    continue
+
+                try:
+                    self._handle(ev)
+                except Exception:
+                    logging.exception("处理事件失败：%s", ev.get("kind"))
+        finally:
+            self._polling = False
+
+        self._refresh_rect()
+        if self._running:
+            self.root.after(30, self._poll)
+
+    def run(self, open_settings_first: bool = False) -> None:
+        self.start_listeners()
+        self.start_tray()
+        self.root.after(30, self._poll)
+        if open_settings_first:
+            self.root.after(250, self._open_settings)
+        try:
+            self.root.mainloop()
+        finally:
+            try:
+                self.root.destroy()
+            except Exception:
+                pass
+
+
+# --------------------------------------------------------------------------
+
+
+def setup_logging() -> None:
+    handlers = []
+    try:
+        handlers.append(logging.FileHandler(LOG_PATH, encoding="utf-8"))
+    except Exception:
+        pass
+
+    # exe 打包成无控制台版本时 stderr 可能是 None，不能直接挂上去
+    if sys.stderr is not None:
+        handlers.append(logging.StreamHandler(sys.stderr))
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        handlers=handlers or [logging.NullHandler()],
+    )
+
+
+def run_selftest() -> int:
+    """
+    `--selftest` 自检：不建窗口、不挂钩子，只检查打包后的运行环境是否完整。
+
+    打包成 exe 之后，任何动态导入（pynput 的 win32 后端、comtypes 生成的
+    UIAutomationClient）都可能悄悄缺件，而在真实划词时才发现就太晚了。
+    这个模式把结果写到 selftest.log，方便排查。
+    """
+    lines: list[str] = []
+
+    def rec(msg: str) -> None:
+        lines.append(msg)
+
+    rec(f"python   : {sys.version.split()[0]}")
+    rec(f"frozen   : {getattr(sys, 'frozen', False)}")
+    rec(f"base_dir : {BASE_DIR}")
+    rec(f"config   : {'存在' if os.path.exists(CONFIG_PATH) else '缺失'}")
+    rec("")
+
+    for mod in ("pynput", "uiautomation", "comtypes", "PIL", "pystray"):
+        try:
+            m = __import__(mod)
+            rec(f"import {mod:<14} ok  {getattr(m, '__version__', '')}")
+        except Exception as e:
+            rec(f"import {mod:<14} FAIL  {e}")
+
+    rec("")
+    try:
+        import uiautomation as auto
+
+        auto.UIAutomationInitializerInThread()
+        root = auto.GetRootControl()
+        kids = root.GetChildren()
+        rec(f"uia root children : {len(kids)}")
+        if kids:
+            rec(f"uia sample        : {kids[0].Name!r} ({kids[0].ClassName})")
+        rec("uia               : OK")
+    except Exception as e:
+        rec(f"uia               : FAIL {e}")
+
+    rec("")
+    try:
+        from hotkeys import parse_combo
+
+        cfg = load_config()
+        for key, combo in (cfg.get("hotkeys") or {}).items():
+            if key.startswith("_") or not isinstance(combo, str) or not combo.strip():
+                continue
+            try:
+                mods, vk = parse_combo(combo)
+                rec(f"hotkey {key:<8} {combo:<20} vk={vk} 修饰键={sorted(mods)}")
+            except Exception as e:
+                rec(f"hotkey {key:<8} {combo:<20} 解析失败：{e}")
+
+        # 进程内实测一次：模拟按键能否真的被自己的热键识别
+        hits: list[int] = []
+        from hotkeys import HotkeyListener
+
+        listener = HotkeyListener({"<ctrl>+<alt>+t": lambda: hits.append(1)})
+        listener.start()
+        time.sleep(1.2)
+        from pynput import keyboard as _kb
+
+        ctl = _kb.Controller()
+        ctl.press(_kb.Key.ctrl)
+        ctl.press(_kb.Key.alt)
+        ctl.press("t")
+        time.sleep(0.06)
+        ctl.release("t")
+        ctl.release(_kb.Key.alt)
+        ctl.release(_kb.Key.ctrl)
+        time.sleep(1.2)
+        listener.stop()
+        rec(f"hotkey 实测       : {'命中' if hits else '未命中'}")
+    except Exception as e:
+        rec(f"hotkey            : FAIL {e}")
+
+    rec("")
+    try:
+        engine = build_engine(load_config())
+        rec(f"engine            : {engine.name} 构造成功")
+    except Exception as e:
+        rec(f"engine            : FAIL {e}")
+
+    text = "\n".join(lines)
+    out = os.path.join(BASE_DIR, "selftest.log")
+    try:
+        with open(out, "w", encoding="utf-8") as f:
+            f.write(text)
+    except Exception as e:
+        print(f"写 selftest.log 失败：{e}")
+    print(text)
+    logging.info("自检完成")
+    return 0
+
+
+def main() -> int:
+    set_dpi_awareness()
+    setup_logging()
+
+    if "--selftest" in sys.argv:
+        return run_selftest()
+
+    ensure_config()
+
+    if not single_instance():
+        logging.info("已有实例在运行")
+        try:
+            from tkinter import messagebox
+            root = tk.Tk()
+            root.withdraw()
+            messagebox.showinfo("划词翻译", "程序已经在运行了。\n看屏幕右下角的托盘图标即可。")
+            root.destroy()
+        except Exception:
+            pass
+        return 1
+
+    try:
+        app = App()
+    except Exception as e:
+        logging.exception("初始化失败")
+        try:
+            from tkinter import messagebox
+            root = tk.Tk()
+            root.withdraw()
+            messagebox.showerror("划词翻译", f"初始化失败：\n{e}")
+            root.destroy()
+        except Exception:
+            pass
+        return 1
+
+    cfg = app.cfg
+    if not getattr(sys, "frozen", False):
+        print("划词翻译器已启动（托盘运行，按 Ctrl+Alt+Q 退出）")
+        print(f"  默认目标语言：{cfg.get('target_lang')}")
+        for k, v in (cfg.get("hotkeys") or {}).items():
+            if not k.startswith("_"):
+                print(f"  {k:>9}  {v}")
+
+    app.run(open_settings_first="--settings" in sys.argv)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

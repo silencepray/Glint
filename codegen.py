@@ -1,10 +1,9 @@
 # -*- coding: utf-8 -*-
-"""F1：把一个编程概念拆成 Python / C / C++ / Java 四段示例代码。
-F2：把选中的词拿去搜百度，结果直接抽出来显示在浮窗里（不弹浏览器）。
+"""F1 / F2 都走网页搜索，结果抽成"标题 + 摘要"放进浮窗，不弹浏览器。
 
-为什么 F1 不用现成的翻译引擎：MyMemory 和百度都是"逐句对译"，讲不出跨语言
-的对应关系；只有大模型能做这件事。所以这里固定读 engine.openai 那组配置，
-和当前选中的翻译引擎无关。
+F1 = 查询词后面补「用法」，看的是代码怎么写；
+F2 = 原词直接搜。
+两者都不依赖翻译引擎，也不需要大模型。
 """
 
 from __future__ import annotations
@@ -15,88 +14,12 @@ import re
 import time
 import urllib.parse
 import urllib.request
-from typing import Optional
 
-from translator import Result, TranslationError, _http_json, _opener, clean_output
+from translator import Result, TranslationError, _opener
 
-LANGS = ("Python", "C", "C++", "Java")
-TARGET = "code"  # 浮窗拿它当 target_lang 的占位值
+TARGET_CODE = "code"   # F1 的 target_lang 占位值
+MAX_CHARS = 1800       # 浮窗里的结果上限，超出会截断
 
-SYSTEM_PROMPT = (
-    "你是资深程序员。用户会给你一个编程概念（中文或英文都可能），"
-    "请给出同一个概念在 Python、C、C++、Java 四门语言下的最小示例。\n"
-    "严格按下面的格式输出，四段之间空一行，段外不要写任何多余的文字；"
-    "不要 markdown 代码围栏，也就是不要出现三个反引号：\n"
-    "Python\n<代码>\n\n"
-    "C\n<代码>\n\n"
-    "C++\n<代码>\n\n"
-    "Java\n<代码>\n"
-    "每段代码不超过 8 行，只保留体现这个概念的语句：不要 main、"
-    "不要 include/import、不要注释、不要打印输出。"
-    "如果这门语言里确实没有对应写法，这一段只写一行「无直接对应」。"
-)
-
-MAX_CHARS = 1800  # 浮窗里的结果上限，超出会截断
-
-
-def _strip_fences(text: str) -> str:
-    """模型有时还是会加 ```python 围栏，浮窗里显示出来很难看，直接丢掉这几行。"""
-    keep = [ln for ln in text.splitlines() if not ln.strip().startswith("```")]
-    return "\n".join(keep).strip()
-
-
-def config_of(cfg: dict) -> dict:
-    return (cfg.get("engine") or {}).get("openai") or {}
-
-
-def available(cfg: dict) -> bool:
-    o = config_of(cfg)
-    return bool(o.get("api_key") and o.get("model") and o.get("base_url"))
-
-
-def generate(term: str, cfg: dict) -> Result:
-    """调大模型生成四段代码。失败抛 TranslationError（文案可直接给用户看）。"""
-    o = config_of(cfg)
-    if not o.get("api_key") or not o.get("model") or not o.get("base_url"):
-        raise TranslationError(
-            "F1 要大模型：请到 设置 → 翻译引擎 → OpenAI 兼容 "
-            "填好 Base URL、模型名和 API Key"
-        )
-
-    t0 = time.monotonic()
-    data = _http_json(
-        f"{str(o['base_url']).rstrip('/')}/chat/completions",
-        payload={
-            "model": o["model"],
-            "temperature": 0.2,
-            "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": term},
-            ],
-        },
-        headers={"Authorization": f"Bearer {o['api_key']}"},
-        timeout=50,
-        proxy=(cfg.get("proxy") or None),
-    )
-
-    try:
-        out = data["choices"][0]["message"]["content"].strip()
-    except (KeyError, IndexError, TypeError):
-        raise TranslationError(f"接口返回格式不符：{str(data)[:160]}")
-    if not out:
-        raise TranslationError("模型返回了空内容")
-
-    out = _strip_fences(clean_output(out))
-    if len(out) > MAX_CHARS:
-        out = out[:MAX_CHARS] + "\n…（已截断）"
-
-    return Result(
-        text=out,
-        target_lang=TARGET,
-        source_lang="auto",
-        engine="大模型",
-        elapsed_ms=int((time.monotonic() - t0) * 1000),
-    )
 
 
 # ------------------------------------------------------------------ F2 搜索
@@ -124,35 +47,35 @@ def _clean_text(raw: str) -> str:
     return " ".join(s.split())
 
 
-def query_of(term: str, cfg: dict) -> str | None:
-    """拼出真正要搜的词：默认在前面补 search.lang（默认 python）。
+def query_of(term: str, cfg: dict, suffix: str = "") -> str | None:
+    """拼出真正要搜的词。
 
-    语言放在前面而不是后面：实测必应对"装饰器 python"会把"装饰器"当成
-    "装饰"（满屏装修公司），对"python 装饰器"才给真正的技术文章。
-    词里已经带语言名时就不重复拼。
+    · 中文词前面补 search.lang（默认 python）—— 实测"装饰器 python"会被当成装修，
+      "python 装饰器"才给技术文章；
+    · 纯英文术语（decorator、RAII）本身就是编程词，不补语言；
+    · 词里已经带语言名也就不重复补；
+    · suffix 用于 F1 的「用法」。
     """
     base = " ".join(term.split())
     if not base:
         return None
-    # 纯英文的术语本身就是编程词（decorator、RAII、list comprehension），
-    # 再拼语言反而把关键词稀释掉；只有中文词才需要语言来锚定语境。
-    if not re.search(r"[\u4e00-\u9fff]", base):
-        return base
-    if any(h in base.lower() for h in _LANG_HINTS):
-        return base
+
     lang = str(((cfg.get("search") or {}).get("lang")) or "").strip()
-    if not lang:
-        return base
-    spec = cfg.get("search") or {}
-    pos = str(spec.get("lang_pos") or "prefix").strip().lower()
-    return f"{base} {lang}" if pos == "suffix" else f"{lang} {base}"
+    if not re.search(r"[\u4e00-\u9fff]", base) or not lang:
+        q = base
+    elif any(h in base.lower() for h in _LANG_HINTS):
+        q = base
+    else:
+        pos = str((cfg.get("search") or {}).get("lang_pos") or "prefix").strip().lower()
+        q = f"{base} {lang}" if pos == "suffix" else f"{lang} {base}"
+    return f"{q} {suffix}".strip() if suffix else q
 
 
-def search_url(term: str, cfg: dict) -> str:
-    """F2 的搜索地址（失败提示里用，方便用户手动核对）。"""
+def search_url(term: str, cfg: dict, suffix: str = "") -> str:
+    """搜索地址（失败提示里给用户手动核对用）。"""
     spec = cfg.get("search") or {}
     engine = (spec.get("engine") or "baidu").strip().lower()
-    q = urllib.parse.quote_plus(query_of(term, cfg) or term)
+    q = urllib.parse.quote_plus(query_of(term, cfg, suffix) or term)
     templates = {
         "baidu": "https://www.baidu.com/s?wd={q}&ie=utf-8",
         "bing": "https://www.bing.com/search?q={q}",
@@ -213,10 +136,10 @@ def _parse_baidu(markup: str) -> list[dict]:
     return items
 
 
-def _fetch_baidu(term: str, cfg: dict) -> list[dict]:
+def _fetch_baidu(term: str, cfg: dict, suffix: str = "") -> list[dict]:
     """取百度结果。不带 cookie 连续请求几次就会被甩到"百度安全验证"页，
     所以每次换一组随机 BAIDUID/BIDUPSID；真被限了就隔半秒再试一次。"""
-    url = search_url(term, cfg)
+    url = search_url(term, cfg, suffix)
     last = "百度没返回结果"
     for attempt in range(2):
         seed = "%032X" % random.randrange(16 ** 32)
@@ -281,19 +204,21 @@ def _format(items: list[dict], query: str, source: str) -> str:
     return "\n".join(lines).strip()
 
 
-def search(term: str, cfg: dict) -> Result:
+def search(
+    term: str, cfg: dict, *, suffix: str = "", target: str = TARGET_SEARCH,
+) -> Result:
     """抓搜索结果直接回给浮窗。百度优先，被限流就自动换必应。"""
-    query = query_of(term, cfg)
+    query = query_of(term, cfg, suffix)
     if not query:
         raise TranslationError("选中的内容里没有可搜索的词")
 
     t0 = time.monotonic()
-    url = search_url(term, cfg)
+    url = search_url(term, cfg, suffix)
     source = "百度"
     items: list[dict] = []
     baidu_note = ""
     try:
-        items = _fetch_baidu(term, cfg)
+        items = _fetch_baidu(term, cfg, suffix)
     except TranslationError as e:
         baidu_note = str(e)
     except Exception as e:  # noqa: BLE001
@@ -320,10 +245,20 @@ def search(term: str, cfg: dict) -> Result:
         text = text[:MAX_CHARS] + "\n…（已截断）"
     return Result(
         text=text,
-        target_lang=TARGET_SEARCH,
+        target_lang=target,
         source_lang="auto",
         engine=source.split("（")[0],
         elapsed_ms=int((time.monotonic() - t0) * 1000),
     )
+
+
+def search_example(term: str, cfg: dict) -> Result:
+    """F1：搜「这个词怎么用、代码例子长什么样」。
+
+    后缀只加一个「用法」，不是「用法 示例」：实测必应 RSS 对中文多词后缀很脆，
+    "python 装饰器 用法 示例" 会被拉回 Python 官网的泛结果，只剩一个「用法」
+    才稳稳给出菜鸟教程 / CSDN / 知乎这类讲代码的文章。
+    """
+    return search(term, cfg, suffix="用法", target=TARGET_CODE)
 
 

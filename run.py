@@ -76,7 +76,7 @@ DEFAULT_CONFIG: dict = {
         "settings": "<ctrl>+<alt>+s",
         "reload": "<ctrl>+<alt>+r",
         "quit": "<ctrl>+<alt>+q",
-        "code": "<f1>",
+        "code": "<ctrl>+/",
         "search": "<f2>",
     },
     "capture": {
@@ -463,7 +463,7 @@ class App:
                 elif action == "code":
                     import codegen
 
-                    result = codegen.generate(text, self.cfg)
+                    result = codegen.search_example(text, self.cfg)
                 else:
                     result = self.engine.translate(text, target)
                 self.events.put({"kind": "done", "rid": rid, "result": result})

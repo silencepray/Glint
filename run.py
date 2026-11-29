@@ -48,7 +48,7 @@ import tkinter as tk
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
-from translator import build_engine, detect_lang
+from translator import Result, build_engine, detect_lang
 
 # 打包成 exe 后 __file__ 指向临时解压目录，配置和日志必须放在 exe 旁边
 if getattr(sys, "frozen", False):
@@ -76,6 +76,8 @@ DEFAULT_CONFIG: dict = {
         "settings": "<ctrl>+<alt>+s",
         "reload": "<ctrl>+<alt>+r",
         "quit": "<ctrl>+<alt>+q",
+        "code": "<f1>",
+        "search": "<f2>",
     },
     "capture": {
         "prefer_uia": True,
@@ -109,6 +111,7 @@ DEFAULT_CONFIG: dict = {
         "result_font_size": 11,
     },
     "ui": {"tray": True, "show_error_detail": True, "autostart": False},
+    "search": {"engine": "baidu"},
 }
 
 
@@ -267,6 +270,8 @@ class App:
                 mapping[combo] = self._hot_reload
             elif key == "settings":
                 mapping[combo] = self._hot_settings
+            elif key in ("code", "search"):
+                mapping[combo] = functools.partial(self._hot_action, key)
             else:
                 mapping[combo] = functools.partial(self._hot_translate, key)
         return mapping
@@ -348,6 +353,20 @@ class App:
         except Exception:
             logging.exception("hotkey")
 
+    def _hot_action(self, action: str) -> None:
+        """F1 / F2：同样先取词，取到之后走不同处理，target 只是占位。"""
+        from pynput import mouse as pm
+
+        try:
+            x, y = pm.Controller().position
+            self.events.put({
+                "kind": "trigger", "x": int(x), "y": int(y),
+                "target": action, "action": action,
+                "instant": True, "due": time.monotonic(),
+            })
+        except Exception:
+            logging.exception("hotkey action")
+
     def _hot_reload(self) -> None:
         self.events.put({"kind": "reload"})
 
@@ -377,7 +396,10 @@ class App:
         elif kind == "toggle_pause":
             self._toggle_pause()
         elif kind == "trigger":
-            self._start(ev["x"], ev["y"], ev["target"], ev["instant"])
+            self._start(
+                ev["x"], ev["y"], ev["target"], ev["instant"],
+                action=ev.get("action", "translate"),
+            )
         elif kind == "empty":
             self._on_empty(ev)
         elif kind == "grabbed":
@@ -389,16 +411,20 @@ class App:
         else:
             logging.warning("未知事件：%s", kind)
 
-    def _start(self, x: int, y: int, target: str, instant: bool) -> None:
+    def _start(
+        self, x: int, y: int, target: str, instant: bool, action: str = "translate",
+    ) -> None:
         if self.paused:
             return
         if self.popup.is_point_inside(x, y):
             logging.info("跳过：触发点在浮窗内 (%s,%s)", x, y)
             return
 
-        logging.info("触发翻译 (%s,%s) -> %s instant=%s", x, y, target, instant)
+        logging.info("触发 %s (%s,%s) -> %s instant=%s", action, x, y, target, instant)
         rid = self._next_id()
-        self._pending[rid] = {"anchor": (x, y), "target": target, "instant": instant}
+        self._pending[rid] = {
+            "anchor": (x, y), "target": target, "instant": instant, "action": action,
+        }
 
         # 这里故意不先弹浮窗。
         # 浮窗会盖在鼠标位置的右下方，而取词点就是鼠标位置：UIA 的
@@ -406,10 +432,14 @@ class App:
         # 同时浮窗一显示就把前台焦点从用户正在选词的窗口上拿走，
         # Ctrl+C 兜底也就复制不到东西。两个通道会一起废掉。
         # 所以先取词，取到了再由 _on_grabbed 弹出加载态。
-        self.executor.submit(self._grab_and_translate, rid, x, y, target)
+        self.executor.submit(
+            self._grab_and_translate, rid, x, y, target, action,
+        )
 
-    def _grab_and_translate(self, rid: int, x: int, y: int, target: str) -> None:
-        """worker 线程：取词 → 翻译。只往队列里放结果。"""
+    def _grab_and_translate(
+        self, rid: int, x: int, y: int, target: str, action: str = "translate",
+    ) -> None:
+        """worker 线程：取词 → 按 action 处理（翻译 / 四语言示例 / 搜索）。"""
         try:
             grab = self.capturer.grab(x, y)
             if grab is None or not grab.text:
@@ -426,7 +456,21 @@ class App:
             })
 
             try:
-                result = self.engine.translate(text, target)
+                if action == "search":
+                    import codegen
+
+                    url = codegen.open_search(text, self.cfg)
+                    result = Result(
+                        text=f"已在浏览器搜索：\n{url}",
+                        target_lang="search", source_lang=detect_lang(text),
+                        engine="浏览器", elapsed_ms=0,
+                    )
+                elif action == "code":
+                    import codegen
+
+                    result = codegen.generate(text, self.cfg)
+                else:
+                    result = self.engine.translate(text, target)
                 self.events.put({"kind": "done", "rid": rid, "result": result})
             except Exception as e:
                 from translator import TranslationError
@@ -434,8 +478,8 @@ class App:
                 if isinstance(e, TranslationError):
                     msg = str(e)
                 else:
-                    logging.exception("translate")
-                    msg = f"翻译异常：{e}"
+                    logging.exception("action=%s", action)
+                    msg = f"{'生成' if action == 'code' else '处理'}异常：{e}"
                 self.events.put({"kind": "error", "rid": rid, "msg": msg})
         except Exception as e:
             logging.exception("grab")

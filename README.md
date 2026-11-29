@@ -11,6 +11,7 @@
 - 三选项卡设置窗口，改完即生效，不用重启
 - 托盘常驻，一键暂停
 - 可开机自启，开关在设置里
+- `F1` 查术语在 Python / C / C++ / Java 里的写法，`F2` 直接搜这个词
 
 ---
 
@@ -51,12 +52,19 @@ python run.py --selftest   # 环境自检，结果写到 selftest.log
 | `Ctrl+Alt+T` | 译成简体中文 |
 | `Ctrl+Alt+E` | 译成英文 |
 | `Ctrl+Alt+J` | 译成日文 |
+| `F1` | 看这个术语在 Python / C / C++ / Java 里怎么写（四种语言各一段示例代码） |
+| `F2` | 用搜索引擎查这个词（默认百度，可改 `search.engine`） |
 | `Ctrl+Alt+S` | 打开设置窗口 |
 | `Ctrl+Alt+R` | 重载配置 |
 | `Ctrl+Alt+Q` | 退出 |
 | `Esc` | 关掉当前浮窗 |
 
 热键可以和拖选同时用。文字已经在选中状态时，用热键比再拖一次更快。
+
+`F1` 走的是大模型：它要"比较四种语言的写法"，逐句对译的引擎做不了这件事。所以要在
+设置 → 翻译引擎 → OpenAI 兼容 里填好 Base URL、模型名和 API Key（豆包方舟、DeepSeek、
+Kimi、本地 Ollama 都行，只要接口兼容 `/chat/completions`）。没配的话按 F1 会直接告诉你缺哪一项。
+`F2` 不依赖任何引擎，取到词就直接调默认浏览器。
 
 ---
 
@@ -180,6 +188,7 @@ langs.py        30 种语言表：显示名、MyMemory 码、百度码、本地�
 popup.py        浮窗：卡片式布局、双主题、淡入、加载动画
 settings.py     设置窗口：三选项卡
 startup.py      开机自启：HKCU Run 键读写、路径自愈
+codegen.py      F1 四语言示例 + F2 搜索地址（走 OpenAI 兼容接口）
 theme.py        色板、混色、跟随系统深浅色
 config.json     配置（首次运行自动生成）
 make_icon.py    生成 assets/app.ico

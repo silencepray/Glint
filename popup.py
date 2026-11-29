@@ -90,7 +90,7 @@ DWMWA_WINDOW_CORNER_PREFERENCE = 33
 DWMWCP_ROUND = 2
 
 # 结果区最多显示多少字。错误详情常常很长，截断后浮窗才不会被撑爆。
-MAX_RESULT_CHARS = 600
+MAX_RESULT_CHARS = 1800
 
 
 def dpi_scale() -> float:
@@ -587,7 +587,10 @@ class Popup:
     def _set_lang_pair(self, source_lang: str, target_lang: str) -> None:
         src = source_lang if source_lang and source_lang not in ("auto", "", None) else None
         left = lang_name(src) if src else "自动识别"
-        right = lang_name(target_lang)
+        # code / search 是 F1、F2 的占位目标语言，没有对应的语言表条目
+        right = {"code": "Python · C · C++ · Java", "search": "搜索引擎"}.get(target_lang)
+        if right is None:
+            right = lang_name(target_lang)
         self.lang_lbl.configure(text=f"{left}  →  {right}")
 
     def _show_origin(self, origin_text: str) -> None:
@@ -619,7 +622,8 @@ class Popup:
         if error:
             self._set_state("error")
             self._set_result_text(error, t["error"])
-            self.meta.configure(text="翻译失败 · 可复制原因")
+            verb = {"code": "生成", "search": "搜索"}.get(target_lang, "翻译")
+            self.meta.configure(text=f"{verb}失败 · 可复制原因")
             # 错误态也保留复制按钮：用户要把报错贴给别人时用得上
             self.copy_btn.pack(side="right")
             return
@@ -638,7 +642,8 @@ class Popup:
             self._loading = True
             self.copy_btn.pack_forget()
             # 先直接落一次文字：动画的首帧可能还没轮到主循环，不能指望它
-            self._set_result_text("翻译中", t["muted"])
+            verb = {"code": "生成中", "search": "搜索中"}.get(target_lang, "翻译中")
+            self._set_result_text(verb, t["muted"])
             self.meta.configure(text="")
             self._start_loading_anim()
             return

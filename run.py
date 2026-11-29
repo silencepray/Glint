@@ -76,8 +76,8 @@ DEFAULT_CONFIG: dict = {
         "settings": "<ctrl>+<alt>+s",
         "reload": "<ctrl>+<alt>+r",
         "quit": "<ctrl>+<alt>+q",
-        "code": "<ctrl>+/",
-        "search": "<f2>",
+        "code": "",
+        "search": "<ctrl>+/",
     },
     "capture": {
         "prefer_uia": True,

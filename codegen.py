@@ -143,7 +143,9 @@ def query_of(term: str, cfg: dict) -> str | None:
     lang = str(((cfg.get("search") or {}).get("lang")) or "").strip()
     if not lang:
         return base
-    return f"{lang} {base}"
+    spec = cfg.get("search") or {}
+    pos = str(spec.get("lang_pos") or "prefix").strip().lower()
+    return f"{base} {lang}" if pos == "suffix" else f"{lang} {base}"
 
 
 def search_url(term: str, cfg: dict) -> str:

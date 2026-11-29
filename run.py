@@ -111,7 +111,7 @@ DEFAULT_CONFIG: dict = {
         "result_font_size": 11,
     },
     "ui": {"tray": True, "show_error_detail": True, "autostart": False},
-    "search": {"engine": "baidu", "lang": "python"},
+    "search": {"engine": "baidu", "lang": "python", "lang_pos": "prefix"},
 }
 
 

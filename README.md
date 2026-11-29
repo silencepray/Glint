@@ -70,10 +70,11 @@ Kimi、本地 Ollama 都行，只要接口兼容 `/chat/completions`）。没配
 纯英文术语（`decorator`、`RAII`、`list comprehension`）本身就是编程词，不补；
 选中的词里已经带语言名就不重复补。
 默认搜百度；百度偶尔会要求安全验证，这时自动换必应并把来源标在浮窗第一行。
-改 `config.json` 里的 `search.engine`（baidu / bing）和 `search.lang`（设成空字符串就不补语言）：
+改 `config.json` 里的 `search.engine`（baidu / bing）、`search.lang`（设成空字符串就不补语言）
+和 `search.lang_pos`（`prefix` 放前面，`suffix` 放到词后面）：
 
 ```json
-"search": { "engine": "baidu", "lang": "python" }
+"search": { "engine": "baidu", "lang": "python", "lang_pos": "prefix" }
 ```
 
 ---

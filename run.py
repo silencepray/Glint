@@ -499,7 +499,7 @@ class App:
             if err and self.cfg.get("ui", {}).get("show_error_detail", True):
                 msg = f"取词失败：{err}"
             else:
-                msg = "没取到选中的文字"
+                msg = "没取到选中的文字：先选中文字，把鼠标停在这段文字上，再按热键"
             self.popup.show("", pending["target"], pending["anchor"], error=msg, rid=rid)
 
     def _on_grabbed(self, ev: dict) -> None:

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import time
 from typing import Callable
 
 from pynput import keyboard
@@ -100,7 +101,10 @@ class HotkeyListener:
             self._specs.append((mods, vk, callback, combo))
 
         self._mods: set[str] = set()
-        self._held: set[str] = set()
+        # 记录每个组合最近一次触发的时间，而不是"按下中"的集合。
+        # 原因：某些情况下（模拟按键、焦点切换、系统吞掉 keyup）抬起事件会丢，
+        # 用集合会把组合永远标成"按住"，之后按同一组合全被吞掉 —— 表现就是热键失灵。
+        self._last_fire: dict[str, float] = {}
         self._extra = on_press_extra
         self._listener = keyboard.Listener(
             on_press=self._on_press, on_release=self._on_release
@@ -137,12 +141,14 @@ class HotkeyListener:
             return
 
         held = frozenset(self._mods)
+        now = time.monotonic()
         for mods, spec_vk, callback, combo in self._specs:
             if spec_vk != vk or mods != held:
                 continue
-            if combo in self._held:
+            # 按住不放时系统会连发 press，0.8 秒内的重复按当作长按
+            if now - self._last_fire.get(combo, -10.0) < 0.8:
                 continue
-            self._held.add(combo)
+            self._last_fire[combo] = now
             try:
                 callback()
             except Exception:
@@ -154,9 +160,10 @@ class HotkeyListener:
             self._mods.discard(name)
             return
 
+        # 抬起时把组合的"刚触发过"标记清掉，这样连按两次也能各生效一次
         vk = to_vk(key)
         if vk is None:
             return
         for _mods, spec_vk, _callback, combo in self._specs:
             if spec_vk == vk:
-                self._held.discard(combo)
+                self._last_fire.pop(combo, None)

@@ -111,7 +111,7 @@ DEFAULT_CONFIG: dict = {
         "result_font_size": 11,
     },
     "ui": {"tray": True, "show_error_detail": True, "autostart": False},
-    "search": {"engine": "baidu"},
+    "search": {"engine": "baidu", "lang": "python"},
 }
 
 
@@ -459,12 +459,7 @@ class App:
                 if action == "search":
                     import codegen
 
-                    url = codegen.open_search(text, self.cfg)
-                    result = Result(
-                        text=f"已在浏览器搜索：\n{url}",
-                        target_lang="search", source_lang=detect_lang(text),
-                        engine="浏览器", elapsed_ms=0,
-                    )
+                    result = codegen.search(text, self.cfg)
                 elif action == "code":
                     import codegen
 

@@ -11,7 +11,7 @@
 - 三选项卡设置窗口，改完即生效，不用重启
 - 托盘常驻，一键暂停
 - 可开机自启，开关在设置里
-- `F1` 查术语在 Python / C / C++ / Java 里的写法，`F2` 直接搜这个词
+- `F1` 查术语在 Python / C / C++ / Java 里的写法，`F2` 直接搜这个词，结果都在浮窗里看
 
 ---
 
@@ -53,7 +53,7 @@ python run.py --selftest   # 环境自检，结果写到 selftest.log
 | `Ctrl+Alt+E` | 译成英文 |
 | `Ctrl+Alt+J` | 译成日文 |
 | `F1` | 看这个术语在 Python / C / C++ / Java 里怎么写（四种语言各一段示例代码） |
-| `F2` | 用搜索引擎查这个词（默认百度，可改 `search.engine`） |
+| `F2` | 搜这个词，前 6 条结果（标题 + 摘要）直接显示在浮窗里，不弹浏览器 |
 | `Ctrl+Alt+S` | 打开设置窗口 |
 | `Ctrl+Alt+R` | 重载配置 |
 | `Ctrl+Alt+Q` | 退出 |
@@ -64,7 +64,17 @@ python run.py --selftest   # 环境自检，结果写到 selftest.log
 `F1` 走的是大模型：它要"比较四种语言的写法"，逐句对译的引擎做不了这件事。所以要在
 设置 → 翻译引擎 → OpenAI 兼容 里填好 Base URL、模型名和 API Key（豆包方舟、DeepSeek、
 Kimi、本地 Ollama 都行，只要接口兼容 `/chat/completions`）。没配的话按 F1 会直接告诉你缺哪一项。
-`F2` 不依赖任何引擎，取到词就直接调默认浏览器。
+`F2` 不依赖任何引擎：它直接把查询发到搜索页、把结果页里的标题和摘要抓回来放进浮窗，
+所以不会弹浏览器。查询词默认在**前面**补上 `search.lang`（默认 `python`）——
+原因是搜索引擎对"装饰器 python"会把"装饰器"当成装修，对"python 装饰器"才给技术文章；
+纯英文术语（`decorator`、`RAII`、`list comprehension`）本身就是编程词，不补；
+选中的词里已经带语言名就不重复补。
+默认搜百度；百度偶尔会要求安全验证，这时自动换必应并把来源标在浮窗第一行。
+改 `config.json` 里的 `search.engine`（baidu / bing）和 `search.lang`（设成空字符串就不补语言）：
+
+```json
+"search": { "engine": "baidu", "lang": "python" }
+```
 
 ---
 
@@ -188,7 +198,7 @@ langs.py        30 种语言表：显示名、MyMemory 码、百度码、本地�
 popup.py        浮窗：卡片式布局、双主题、淡入、加载动画
 settings.py     设置窗口：三选项卡
 startup.py      开机自启：HKCU Run 键读写、路径自愈
-codegen.py      F1 四语言示例 + F2 搜索地址（走 OpenAI 兼容接口）
+codegen.py      F1 四语言示例（走 OpenAI 兼容接口）+ F2 搜索结果抓取（百度 / 必应）
 theme.py        色板、混色、跟随系统深浅色
 config.json     配置（首次运行自动生成）
 make_icon.py    生成 assets/app.ico

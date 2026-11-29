@@ -66,7 +66,9 @@ python run.py --selftest   # 环境自检，结果写到 selftest.log
 纯英文术语（`decorator`、`RAII`、`list comprehension`）本身就是编程词，不补；
 选中的词里已经带语言名就不重复补。
 默认搜百度；百度偶尔会要求安全验证，这时自动换必应并把来源标在浮窗第一行。
-改 `config.json` 里的 `search.engine`（baidu / bing）、`search.lang`（设成空字符串就不补语言）
+**要搜的语言**在 设置 → 常规 → 搜索内容 里选：`Python` / `Java` / `C语言` / `C++` / `普通搜索`
+（普通搜索 = 不在前面拼语言，原词直接搜）。
+也可以改 `config.json` 里的 `search.engine`（baidu / bing）、`search.lang`（设成空字符串就不补语言）
 和 `search.lang_pos`（`prefix` 放前面，`suffix` 放到词后面）：
 
 ```json

@@ -38,6 +38,15 @@ FONT = "Microsoft YaHei UI"
 # 强调色预设：几个足够分辨的品牌色
 ACCENTS = ["#2f6feb", "#0f9d76", "#e0552f", "#8b5cf6", "#0b8fbf", "#d946a0"]
 
+# 搜索时在查询词前面拼什么：普通搜索 = 不拼
+SEARCH_TARGETS = {
+    "Python": "python",
+    "Java": "java",
+    "C语言": "c语言",
+    "C++": "c++",
+    "普通搜索": "",
+}
+
 TABS = (("general", "常规"), ("engine", "翻译引擎"), ("look", "外观"))
 
 
@@ -289,6 +298,15 @@ class SettingsWindow:
             state="readonly", width=16, font=self._font(9),
         ).pack()
 
+        right = self._row(inner, "搜索内容", "Ctrl+/ 搜索选中的词时，在前面拼这个语言")
+        cur = str(((self.cfg.get("search") or {}).get("lang")) or "")
+        cur_label = next((k for k, v in SEARCH_TARGETS.items() if v == cur), "Python")
+        self.var_search_lang = tk.StringVar(value=cur_label)
+        ttk.Combobox(
+            right, textvariable=self.var_search_lang, values=list(SEARCH_TARGETS.keys()),
+            state="readonly", width=16, font=self._font(9),
+        ).pack()
+
         right = self._row(inner, "触发方式")
         tr = self.cfg.get("trigger", {}) or {}
         self.var_trigger = tk.StringVar(value="drag" if tr.get("on_drag_select", True) else "hotkey")
@@ -534,6 +552,9 @@ class SettingsWindow:
         """把界面上的值写进 cfg 副本。"""
         label = self.var_lang.get()
         cfg["target_lang"] = self._label_map.get(label, cfg.get("target_lang", "zh-CN"))
+
+        s = cfg.setdefault("search", {})
+        s["lang"] = SEARCH_TARGETS.get(self.var_search_lang.get(), "python")
 
         tr = cfg.setdefault("trigger", {})
         tr["on_drag_select"] = self.var_trigger.get() == "drag"

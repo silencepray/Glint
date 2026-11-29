@@ -10,6 +10,7 @@
 - 浅色 / 深色双主题，跟随系统
 - 三选项卡设置窗口，改完即生效，不用重启
 - 托盘常驻，一键暂停
+- 可开机自启，开关在设置里
 
 ---
 
@@ -93,6 +94,7 @@ python run.py --selftest   # 环境自检，结果写到 selftest.log
 - 目标语言（30 种）
 - 触发方式：拖选自动 / 仅热键
 - 双击选词、最短触发长度
+- 开机自启：登录 Windows 后自动在后台启动（写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，只有打包成 exe 后才生效；exe 挪了位置，下次启动会自动把注册表里的路径改过来）
 
 **翻译引擎**
 - MyMemory（免费，无需密钥，质量一般，有频率限制）
@@ -177,6 +179,7 @@ translator.py   翻译：三引擎 + 缓存 + 长文分段
 langs.py        30 种语言表：显示名、MyMemory 码、百度码、本地检测
 popup.py        浮窗：卡片式布局、双主题、淡入、加载动画
 settings.py     设置窗口：三选项卡
+startup.py      开机自启：HKCU Run 键读写、路径自愈
 theme.py        色板、混色、跟随系统深浅色
 config.json     配置（首次运行自动生成）
 make_icon.py    生成 assets/app.ico

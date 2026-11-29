@@ -108,7 +108,7 @@ DEFAULT_CONFIG: dict = {
         "origin_font_size": 9,
         "result_font_size": 11,
     },
-    "ui": {"tray": True, "show_error_detail": True},
+    "ui": {"tray": True, "show_error_detail": True, "autostart": False},
 }
 
 
@@ -826,6 +826,15 @@ def run_selftest() -> int:
 
     rec("")
     try:
+        import startup
+
+        rec(f"startup cmd : {startup.target_command()}")
+        rec(f"autostart   : {'已开启' if startup.is_enabled() else '未开启'}")
+    except Exception as e:
+        rec(f"startup     : FAIL {e}")
+
+    rec("")
+    try:
         import uiautomation as auto
 
         auto.UIAutomationInitializerInThread()
@@ -902,6 +911,13 @@ def main() -> int:
         return run_selftest()
 
     ensure_config()
+
+    # exe 被挪过位置时，把自启注册表里的路径跟着改掉，免得开机启动一个不存在的文件
+    try:
+        import startup
+        startup.sync_path()
+    except Exception:
+        logging.exception("同步开机自启路径失败")
 
     if not single_instance():
         logging.info("已有实例在运行")

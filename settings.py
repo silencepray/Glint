@@ -31,6 +31,7 @@ from typing import Callable, Optional
 from langs import LANGUAGES, POPULAR, lang_label
 from popup import dpi_scale
 from theme import palette, resolve_theme
+import startup
 
 FONT = "Microsoft YaHei UI"
 
@@ -241,7 +242,7 @@ class SettingsWindow:
             self._tab_lines[key] = line
 
         # 页面容器：固定高度，切换时不跳
-        self.page_host = tk.Frame(self.body, bg=t["bg"], height=self._px(238))
+        self.page_host = tk.Frame(self.body, bg=t["bg"], height=self._px(306))
         self.page_host.pack(fill="both", expand=True)
         self.page_host.pack_propagate(False)
 
@@ -301,6 +302,16 @@ class SettingsWindow:
         right = self._row(inner, "最短长度", "少于这个字数不翻译，过滤误触")
         self.var_min = tk.IntVar(value=int(tr.get("min_chars", 2)))
         self._spin(right, self.var_min, 1, 20).pack()
+
+        # 注册表里的状态才是真实状态，config 只做记录
+        self._startup_usable = startup.target_command() is not None
+        hint = "登录 Windows 后自动在后台启动" if self._startup_usable else "打包成 exe 后才可用"
+        right = self._row(inner, "开机自启", hint)
+        self.var_startup = tk.BooleanVar(value=startup.is_enabled())
+        cb = self._check(right, "启用", self.var_startup)
+        cb.pack()
+        if not self._startup_usable:
+            cb.configure(state="disabled")
 
     # ---- 引擎
 
@@ -541,6 +552,7 @@ class SettingsWindow:
             pop["accent"] = self.var_accent.get()
 
         cfg.setdefault("ui", {})["show_error_detail"] = bool(self.var_err.get())
+        cfg["ui"]["autostart"] = bool(getattr(self, "var_startup", None) and self.var_startup.get())
 
         spec = cfg.setdefault("engine", {})
         spec["name"] = self.var_engine.get()
@@ -551,6 +563,16 @@ class SettingsWindow:
 
     def _save(self) -> None:
         new_cfg = self._collect_into(copy.deepcopy(self.cfg))
+
+        # 开机自启直接写注册表，config 只是留个记录
+        if getattr(self, "var_startup", None) is not None:
+            want = bool(self.var_startup.get())
+            if want and not getattr(self, "_startup_usable", False):
+                self.test_msg.configure(
+                    text="开机自启只在打包成 exe 后生效", fg=self.t["error"]
+                )
+                return
+            startup.apply(want)
 
         name = new_cfg["engine"]["name"]
         if name == "baidu" and not (
@@ -593,6 +615,8 @@ class SettingsWindow:
         self.var_origin.set(True)
         self.var_fade.set(True)
         self.var_err.set(True)
+        self.var_startup.set(False)
+        startup.disable()
         self._render_engine_detail()
 
     # ---------------------------------------------------------------- 窗口

@@ -63,7 +63,7 @@ class SettingsWindow:
         self.t = palette(self.theme_name, p.get("accent"))
 
         self.win = tk.Toplevel(root)
-        self.win.title("划词翻译 · 设置")
+        self.win.title("Glint · 设置")
         self.win.configure(bg=self.t["bg"])
         self.win.resizable(False, False)
         self.win.protocol("WM_DELETE_WINDOW", self.close)
@@ -210,7 +210,7 @@ class SettingsWindow:
         head = tk.Frame(self.body, bg=t["bg"])
         head.pack(fill="x", pady=(0, self._px(8)))
         tk.Label(
-            head, text="划词翻译", bg=t["bg"], fg=t["fg"],
+            head, text="Glint · 划词翻译", bg=t["bg"], fg=t["fg"],
             font=self._font(13, bold=True), anchor="w",
         ).pack(side="left")
         tk.Label(

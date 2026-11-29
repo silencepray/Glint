@@ -21,7 +21,7 @@ if (-not (Test-Path -LiteralPath $icon)) {
 
 & $Python -m PyInstaller `
     --noconfirm --clean --onefile --windowed `
-    --name "划词翻译" `
+    --name "Glint" `
     --icon $icon `
     --hidden-import "pystray._win32" `
     --hidden-import "pynput.keyboard._win32" `
@@ -38,7 +38,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 Write-Host "== 3/3 完成 =="
-$exe = Join-Path $PSScriptRoot "dist\划词翻译.exe"
+$exe = Join-Path $PSScriptRoot "dist\Glint.exe"
 if (Test-Path -LiteralPath $exe) {
     $size = [math]::Round((Get-Item -LiteralPath $exe).Length / 1MB, 1)
     Write-Host "产物：$exe  ($size MB)" -ForegroundColor Green

@@ -660,7 +660,7 @@ class App:
         )
 
         try:
-            self.tray = pystray.Icon("doubao_translator", image, "划词翻译", menu)
+            self.tray = pystray.Icon("doubao_translator", image, "Glint · 划词翻译", menu)
             threading.Thread(target=self.tray.run, daemon=True, name="tray").start()
         except Exception:
             logging.exception("启动托盘失败")
@@ -909,7 +909,7 @@ def main() -> int:
             from tkinter import messagebox
             root = tk.Tk()
             root.withdraw()
-            messagebox.showinfo("划词翻译", "程序已经在运行了。\n看屏幕右下角的托盘图标即可。")
+            messagebox.showinfo("Glint", "程序已经在运行了。\n看屏幕右下角的托盘图标即可。")
             root.destroy()
         except Exception:
             pass
@@ -923,7 +923,7 @@ def main() -> int:
             from tkinter import messagebox
             root = tk.Tk()
             root.withdraw()
-            messagebox.showerror("划词翻译", f"初始化失败：\n{e}")
+            messagebox.showerror("Glint", f"初始化失败：\n{e}")
             root.destroy()
         except Exception:
             pass
@@ -931,7 +931,7 @@ def main() -> int:
 
     cfg = app.cfg
     if not getattr(sys, "frozen", False):
-        print("划词翻译器已启动（托盘运行，按 Ctrl+Alt+Q 退出）")
+        print("Glint 已启动（托盘运行，按 Ctrl+Alt+Q 退出）")
         print(f"  默认目标语言：{cfg.get('target_lang')}")
         for k, v in (cfg.get("hotkeys") or {}).items():
             if not k.startswith("_"):

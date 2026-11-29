@@ -9,6 +9,7 @@ $ErrorActionPreference = "Stop"
 $root = $PSScriptRoot
 $git  = Join-Path $root "_tools\PortableGit\cmd\git.exe"
 $ssh  = Join-Path $root "_tools\PortableGit\usr\bin\ssh.exe"
+$keyPath = Join-Path $env:USERPROFILE ".ssh\glint"
 
 if (-not (Test-Path $git)) {
     Write-Host "找不到 _tools\PortableGit，请先解压 PortableGit 到该项目目录。" -ForegroundColor Red
@@ -19,7 +20,7 @@ if ([string]::IsNullOrWhiteSpace($Message)) {
     $Message = "update " + (Get-Date -Format "yyyy-MM-dd HH:mm")
 }
 
-$env:GIT_SSH_COMMAND = "`"$ssh`" -i $env:USERPROFILE/.ssh/glint -o StrictHostKeyChecking=accept-new"
+$env:GIT_SSH_COMMAND = "`"$($ssh -replace '\\','/')`" -i $($keyPath -replace '\\','/') -o StrictHostKeyChecking=accept-new"
 
 Set-Location $root
 & $git add -A
@@ -33,4 +34,8 @@ Write-Host "即将提交："
 $staged | ForEach-Object { "  $_" }
 & $git commit -m $Message
 & $git push origin main
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "推送失败，检查网络或密钥。" -ForegroundColor Red
+    exit $LASTEXITCODE
+}
 Write-Host "已推送。" -ForegroundColor Green

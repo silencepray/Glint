@@ -23,7 +23,9 @@
 
 第一次运行会在 exe 旁边自动生成 `config.json`。启动后程序常驻托盘（屏幕右下角），看不到主窗口是正常的。
 
-**注意：不要把 exe 单独拖到别的文件夹**——它和 `config.json`、`translator.log` 是同目录关系，挪走等于换了一份新配置。
+**注意：不要把 exe 单独拖到别的文件夹**——它和 `config.json` 是同目录关系，挪走等于换了一份新配置。
+
+运行日志不在 exe 旁边，在 `%LOCALAPPDATA%\Glint\translator.log`（崩溃记录 `crash.log` 也在那儿）。这样重新打包、清理 `dist` 都不会把日志一起删掉。日志按 512 KB 自动轮转，最多留 3 份备份（`translator.log.1` ~ `.3`），长期挂着也不会撑大。
 
 ### 源码版
 
@@ -265,4 +267,6 @@ Win+R 输入 `shell:startup`，把 exe 的快捷方式丢进去。
 
 ## 十、卸载
 
-删掉整个文件夹即可。程序只写自己目录下的 `config.json` 和 `translator.log`，不碰注册表，不留后台服务。
+删掉 exe 所在文件夹即可。程序写入的位置只有三处：exe 同目录的 `config.json`、`%LOCALAPPDATA%\Glint\`（日志与缓存）、以及开启开机自启时的一条 `HKCU\...\Run` 注册表项。没有安装程序、没有后台服务。
+
+如果开过自启，先在托盘菜单里关掉，或手动删掉 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `Glint` 项，否则下次登录会出现一条指向已删除文件的启动项（不会报错，只是失效残留）。

@@ -395,7 +395,12 @@ class SelectionCapturer:
                 for _ in range(8):
                     if ctrl is None:
                         break
-                    chain.append(f"{ctrl.ControlTypeName}({ctrl.ClassName})")
+                    # Electron 页面的 ClassName 是整串 Tailwind 原子类名，实测单条
+                    # 能到上千字符，进日志前砍到 32 字符，否则日志被这类噪音撑爆
+                    cls_name = (ctrl.ClassName or "")[:32]
+                    chain.append(
+                        f"{ctrl.ControlTypeName}({cls_name})" if cls_name else ctrl.ControlTypeName
+                    )
                     text = self._selection_of(ctrl)
                     if text:
                         return text

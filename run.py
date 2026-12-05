@@ -57,7 +57,50 @@ else:
     BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
-LOG_PATH = os.path.join(BASE_DIR, "translator.log")
+
+# 日志和缓存不放 dist：build.ps1 清理 dist 时会把用户日志一起删掉，
+# 而且 dist 目录里的写入更容易被杀软误判。统一收到 %LOCALAPPDATA%\Glint。
+STATE_DIR = os.path.join(
+    os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "Glint"
+)
+try:
+    os.makedirs(STATE_DIR, exist_ok=True)
+except Exception:
+    STATE_DIR = BASE_DIR
+
+LOG_PATH = os.path.join(STATE_DIR, "translator.log")
+CRASH_PATH = os.path.join(STATE_DIR, "crash.log")
+
+# comtypes 缓存：onefile 每次启动的 _MEIPASS 目录都是新的，
+# 不固定的话每次都要重建 gen 目录、现生成一遍 py，冷启动慢 0.3~1 秒
+COMTYPES_CACHE = os.path.join(STATE_DIR, "comtypes_cache")
+
+
+def setup_comtypes_cache() -> None:
+    """让 comtypes 复用固定目录，别每次启动都在临时目录里重建。
+
+    comtypes.client 在 import 时就会调 _find_gen_dir()，看 comtypes.gen.__path__
+    的第一个元素能不能写。onefile 每次启动的 _MEIPASS 都是新目录，所以它
+    每次都挑一个临时目录重新生成。这里先建好固定目录并塞到 __path__ 首位，
+    再显式把 gen_dir 指过去（_find_gen_dir 取的是 __path__ 的**最后一个**，
+    所以必须手动覆盖）。
+    """
+    try:
+        os.makedirs(COMTYPES_CACHE, exist_ok=True)
+        import comtypes.gen as _gen
+
+        old_paths = [p for p in _gen.__path__ if p != COMTYPES_CACHE]
+        # import comtypes.client 时 _find_gen_dir() 只看 __path__ 的第一个元素能不能写，
+        # 而且返回值取的是最后一个元素。先只留固定目录，让这一轮判断和结果都落在它上面；
+        # 之后再把原有路径接回去，免得读不到随包打进去的生成模块。
+        _gen.__path__ = [COMTYPES_CACHE]
+        import comtypes.client as _client
+
+        _client.gen_dir = COMTYPES_CACHE
+        _gen.__path__ = [COMTYPES_CACHE] + old_paths
+    except Exception:
+        # 缓存目录不可用不该影响启动，退回 comtypes 自己的默认行为
+        pass
 
 DEFAULT_CONFIG: dict = {
     "target_lang": "zh-CN",
@@ -411,6 +454,33 @@ class App:
         else:
             logging.warning("未知事件：%s", kind)
 
+    def _skip_point(self, x: int, y: int) -> bool:
+        """这个点值不值得取词？不值得就当场返回，连任务都不起。"""
+        # 贴着屏幕边缘的坐标基本都是拖选冲到边、或者滚屏时鼠标出界导致的
+        try:
+            from popup import virtual_screen
+
+            x0, y0, x1, y1 = virtual_screen()
+            if x <= x0 + 2 or y <= y0 + 2 or x >= x1 - 2 or y >= y1 - 2:
+                logging.debug("跳过：坐标贴屏幕边缘 (%s,%s)", x, y)
+                return True
+        except Exception:
+            pass
+
+        try:
+            from capturer import process_name_of, window_under_point
+
+            ignore = self.cfg.get("capture", {}).get("ignore_processes") or []
+            hwnd = window_under_point(x, y)
+            if hwnd and ignore:
+                proc = process_name_of(hwnd)
+                if proc and proc.casefold() in {p.casefold() for p in ignore}:
+                    logging.debug("跳过：进程 %s 在忽略列表", proc)
+                    return True
+        except Exception:
+            pass
+        return False
+
     def _start(
         self, x: int, y: int, target: str, instant: bool, action: str = "translate",
     ) -> None:
@@ -418,6 +488,13 @@ class App:
             return
         if self.popup.is_point_inside(x, y):
             logging.info("跳过：触发点在浮窗内 (%s,%s)", x, y)
+            return
+
+        # 桌面 / 任务栏上拖一下不该起任务：忽略名单过去写在 capturer.grab()
+        # 里，等于每次都白排队、白枚举一遍进程，日志里能看到连续四条
+        # "触发 translate -> 进程 explorer.exe 在忽略列表 -> 取词为空"。
+        # 前移到这里，命中就直接返回；顺带挡掉贴着屏幕边缘的误触。
+        if self._skip_point(x, y):
             return
 
         logging.info("触发 %s (%s,%s) -> %s instant=%s", action, x, y, target, instant)
@@ -822,7 +899,15 @@ class App:
 def setup_logging() -> None:
     handlers = []
     try:
-        handlers.append(logging.FileHandler(LOG_PATH, encoding="utf-8"))
+        # 日志只增不减会把磁盘写满（一次 Electron 取词失败就能写上千字符），
+        # 512KB × 3 份够追溯当天问题，又不会无限涨
+        from logging.handlers import RotatingFileHandler
+
+        handlers.append(
+            RotatingFileHandler(
+                LOG_PATH, maxBytes=512 * 1024, backupCount=3, encoding="utf-8"
+            )
+        )
     except Exception:
         pass
 
@@ -944,7 +1029,9 @@ def run_selftest() -> int:
 
 def main() -> int:
     set_dpi_awareness()
+    # 先配日志，再碰 comtypes：它初始化时会打印缓存目录，日志早点就位才看得见
     setup_logging()
+    setup_comtypes_cache()
 
     if "--selftest" in sys.argv:
         return run_selftest()

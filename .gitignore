@@ -18,8 +18,7 @@ translator.log
 selftest.log
 *.log
 
-# 本地临时目录（上传副本、便携 Git 工具链）
-_github_upload/
+# 本地临时目录（便携 Git 工具链）
 _tools/
 
 # 系统垃圾

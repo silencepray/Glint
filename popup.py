@@ -587,8 +587,8 @@ class Popup:
     def _set_lang_pair(self, source_lang: str, target_lang: str) -> None:
         src = source_lang if source_lang and source_lang not in ("auto", "", None) else None
         left = lang_name(src) if src else "自动识别"
-        # code / search 是 F1、F2 的占位目标语言，没有对应的语言表条目
-        right = {"code": "用法 · 示例", "search": "搜索结果"}.get(target_lang)
+        # search 是网页搜索的占位目标语言，没有对应的语言表条目
+        right = {"search": "搜索结果"}.get(target_lang)
         if right is None:
             right = lang_name(target_lang)
         self.lang_lbl.configure(text=f"{left}  →  {right}")
@@ -622,7 +622,7 @@ class Popup:
         if error:
             self._set_state("error")
             self._set_result_text(error, t["error"])
-            verb = {"code": "搜索", "search": "搜索"}.get(target_lang, "翻译")
+            verb = "搜索" if target_lang == "search" else "翻译"
             self.meta.configure(text=f"{verb}失败 · 可复制原因")
             # 错误态也保留复制按钮：用户要把报错贴给别人时用得上
             self.copy_btn.pack(side="right")
@@ -642,7 +642,7 @@ class Popup:
             self._loading = True
             self.copy_btn.pack_forget()
             # 先直接落一次文字：动画的首帧可能还没轮到主循环，不能指望它
-            verb = {"code": "搜索中", "search": "搜索中"}.get(target_lang, "翻译中")
+            verb = "搜索中" if target_lang == "search" else "翻译中"
             self._set_result_text(verb, t["muted"])
             self.meta.configure(text="")
             self._start_loading_anim()

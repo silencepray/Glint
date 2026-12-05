@@ -119,7 +119,6 @@ DEFAULT_CONFIG: dict = {
         "settings": "<ctrl>+<alt>+s",
         "reload": "<ctrl>+<alt>+r",
         "quit": "<ctrl>+<alt>+q",
-        "code": "",
         "search": "<ctrl>+/",
     },
     "capture": {
@@ -226,6 +225,11 @@ def load_config() -> dict:
                 cfg = deep_merge(DEFAULT_CONFIG, json.load(f))
         except Exception as e:
             logging.warning("读取配置失败，使用默认配置：%s", e)
+    # 4d1a416 之前还有一个 "code" 热键（选中词查用法），入口删掉后老配置里可能还留着。
+    # 留着会被当成语言代码走翻译，静默报「不支持 code 语言」，不如这里直接丢掉。
+    hk = cfg.get("hotkeys")
+    if isinstance(hk, dict) and "code" in hk:
+        cfg["hotkeys"] = {k: v for k, v in hk.items() if k != "code"}
     return cfg
 
 
@@ -313,7 +317,7 @@ class App:
                 mapping[combo] = self._hot_reload
             elif key == "settings":
                 mapping[combo] = self._hot_settings
-            elif key in ("code", "search"):
+            elif key == "search":
                 mapping[combo] = functools.partial(self._hot_action, key)
             else:
                 mapping[combo] = functools.partial(self._hot_translate, key)
@@ -397,7 +401,7 @@ class App:
             logging.exception("hotkey")
 
     def _hot_action(self, action: str) -> None:
-        """F1 / F2：同样先取词，取到之后走不同处理，target 只是占位。"""
+        """Ctrl+/：也先取词，取到之后走网页搜索而不是翻译，target 只是占位。"""
         from pynput import mouse as pm
 
         try:
@@ -537,10 +541,6 @@ class App:
                     import codegen
 
                     result = codegen.search(text, self.cfg)
-                elif action == "code":
-                    import codegen
-
-                    result = codegen.search_example(text, self.cfg)
                 else:
                     result = self.engine.translate(text, target)
                 self.events.put({"kind": "done", "rid": rid, "result": result})
@@ -551,7 +551,7 @@ class App:
                     msg = str(e)
                 else:
                     logging.exception("action=%s", action)
-                    msg = f"{'生成' if action == 'code' else '处理'}异常：{e}"
+                    msg = f"处理异常：{e}"
                 self.events.put({"kind": "error", "rid": rid, "msg": msg})
         except Exception as e:
             logging.exception("grab")

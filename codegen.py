@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""F1 / F2 都走网页搜索，结果抽成"标题 + 摘要"放进浮窗，不弹浏览器。
+"""选中词走网页搜索，结果抽成"标题 + 摘要"放进浮窗，不弹浏览器。
 
-F1 = 查询词后面补「用法」，看的是代码怎么写；
-F2 = 原词直接搜。
-两者都不依赖翻译引擎，也不需要大模型。
+由 `Ctrl+/` 触发（旧版 F1/F2 两个入口已合并成这一个），
+查询词按设置里的「搜索内容」补语言前缀，规则见 query_of()。
+不依赖翻译引擎，也不需要大模型。
 """
 
 from __future__ import annotations
@@ -17,12 +17,11 @@ import urllib.request
 
 from translator import Result, TranslationError, _opener
 
-TARGET_CODE = "code"   # F1 的 target_lang 占位值
 MAX_CHARS = 1800       # 浮窗里的结果上限，超出会截断
 
 
 
-# ------------------------------------------------------------------ F2 搜索
+# ------------------------------------------------------------------ 搜索
 #
 # 用户要的是"结果直接看，不弹浏览器"：这里直接抓百度结果页的 HTML，
 # 抽出标题 + 摘要放进浮窗。百度对普通的浏览器 UA 不设验证页（实测可解析），
@@ -47,14 +46,13 @@ def _clean_text(raw: str) -> str:
     return " ".join(s.split())
 
 
-def query_of(term: str, cfg: dict, suffix: str = "") -> str | None:
+def query_of(term: str, cfg: dict) -> str | None:
     """拼出真正要搜的词。
 
     · 中文词前面补 search.lang（默认 python）—— 实测"装饰器 python"会被当成装修，
       "python 装饰器"才给技术文章；
     · 纯英文术语（decorator、RAII）本身就是编程词，不补语言；
-    · 词里已经带语言名也就不重复补；
-    · suffix 用于 F1 的「用法」。
+    · 词里已经带语言名也就不重复补。
     """
     base = " ".join(term.split())
     if not base:
@@ -68,14 +66,14 @@ def query_of(term: str, cfg: dict, suffix: str = "") -> str | None:
     else:
         pos = str((cfg.get("search") or {}).get("lang_pos") or "prefix").strip().lower()
         q = f"{base} {lang}" if pos == "suffix" else f"{lang} {base}"
-    return f"{q} {suffix}".strip() if suffix else q
+    return q
 
 
-def search_url(term: str, cfg: dict, suffix: str = "") -> str:
+def search_url(term: str, cfg: dict) -> str:
     """搜索地址（失败提示里给用户手动核对用）。"""
     spec = cfg.get("search") or {}
     engine = (spec.get("engine") or "baidu").strip().lower()
-    q = urllib.parse.quote_plus(query_of(term, cfg, suffix) or term)
+    q = urllib.parse.quote_plus(query_of(term, cfg) or term)
     templates = {
         "baidu": "https://www.baidu.com/s?wd={q}&ie=utf-8",
         "bing": "https://www.bing.com/search?q={q}",
@@ -136,10 +134,10 @@ def _parse_baidu(markup: str) -> list[dict]:
     return items
 
 
-def _fetch_baidu(term: str, cfg: dict, suffix: str = "") -> list[dict]:
+def _fetch_baidu(term: str, cfg: dict) -> list[dict]:
     """取百度结果。不带 cookie 连续请求几次就会被甩到"百度安全验证"页，
     所以每次换一组随机 BAIDUID/BIDUPSID；真被限了就隔半秒再试一次。"""
-    url = search_url(term, cfg, suffix)
+    url = search_url(term, cfg)
     last = "百度没返回结果"
     for attempt in range(2):
         seed = "%032X" % random.randrange(16 ** 32)
@@ -204,21 +202,19 @@ def _format(items: list[dict], query: str, source: str) -> str:
     return "\n".join(lines).strip()
 
 
-def search(
-    term: str, cfg: dict, *, suffix: str = "", target: str = TARGET_SEARCH,
-) -> Result:
+def search(term: str, cfg: dict, *, target: str = TARGET_SEARCH) -> Result:
     """抓搜索结果直接回给浮窗。百度优先，被限流就自动换必应。"""
-    query = query_of(term, cfg, suffix)
+    query = query_of(term, cfg)
     if not query:
         raise TranslationError("选中的内容里没有可搜索的词")
 
     t0 = time.monotonic()
-    url = search_url(term, cfg, suffix)
+    url = search_url(term, cfg)
     source = "百度"
     items: list[dict] = []
     baidu_note = ""
     try:
-        items = _fetch_baidu(term, cfg, suffix)
+        items = _fetch_baidu(term, cfg)
     except TranslationError as e:
         baidu_note = str(e)
     except Exception as e:  # noqa: BLE001
@@ -250,15 +246,5 @@ def search(
         engine=source.split("（")[0],
         elapsed_ms=int((time.monotonic() - t0) * 1000),
     )
-
-
-def search_example(term: str, cfg: dict) -> Result:
-    """F1：搜「这个词怎么用、代码例子长什么样」。
-
-    后缀只加一个「用法」，不是「用法 示例」：实测必应 RSS 对中文多词后缀很脆，
-    "python 装饰器 用法 示例" 会被拉回 Python 官网的泛结果，只剩一个「用法」
-    才稳稳给出菜鸟教程 / CSDN / 知乎这类讲代码的文章。
-    """
-    return search(term, cfg, suffix="用法", target=TARGET_CODE)
 
 

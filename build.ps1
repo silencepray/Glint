@@ -64,7 +64,16 @@ $commonArgs = @(
     "--hidden-import", "pystray._win32",
     "--hidden-import", "pynput.keyboard._win32",
     "--hidden-import", "pynput.mouse._win32",
-    "--collect-submodules", "comtypes"
+    "--collect-submodules", "comtypes",
+    # OCR 用的是 winrt（pywinrt）：模块在函数里延迟导入，打包器不一定能追到，
+    # 这里显式点出来，缺了会出现"截图翻译点了没反应"
+    "--hidden-import", "winrt.windows.media.ocr",
+    "--hidden-import", "winrt.windows.graphics.imaging",
+    "--hidden-import", "winrt.windows.storage.streams",
+    "--hidden-import", "winrt.windows.globalization",
+    # winrt 带了自己的 PyInstaller hook（winrt/__pyinstaller），collect-all 才会把
+    # _winrt.pyd 和各语言绑定一起搬进去
+    "--collect-all", "winrt"
 )
 
 $results = @()

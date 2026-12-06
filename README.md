@@ -33,7 +33,7 @@
 
 **注意：不要把 exe 单独拖到别的文件夹**——它和 `config.json` 是同目录关系，挪走等于换了一份新配置。目录版挪动时要整个文件夹一起挪。
 
-从网盘/群里下载的 exe，Windows SmartScreen 会拦一次（因为没买代码签名证书）：点「更多信息」→「仍要运行」。想确认下到的是原包，核对发布页给出的 SHA256：`Get-FileHash .\Glint.exe -Algorithm SHA256`。
+从网盘/群里下载的 exe，Windows SmartScreen 会拦一次（因为没买代码签名证书）：点「更多信息」→「仍要运行」。想确认下到的是原包，核对发布页给出的 SHA256：`Get-FileHash .\Glint.exe -Algorithm SHA256`（zip 同理，改个文件名）。每次发布都附带 `SHA256SUMS.txt`，里面一行为一个包：`<sha256>  <文件名>`。目录版解压后 `Glint.exe` 与 `_internal` 必须在同一层，缺了任一个都启动不了。
 
 运行日志不在 exe 旁边，在 `%LOCALAPPDATA%\Glint\translator.log`（崩溃记录 `crash.log` 也在那儿）。这样重新打包、清理 `dist` 都不会把日志一起删掉。日志按 512 KB 自动轮转，最多留 3 份备份（`translator.log.1` ~ `.3`），长期挂着也不会撑大。
 
@@ -356,8 +356,18 @@ python -m pytest            # 只跑测试，约 2 秒
 - `--icon` 必须传**绝对路径**：`--specpath build` 会把相对路径解析到 `build\` 下面
 - `--version-file build\version_info.txt`：由 `make_versionfile.py` 按 `version.py` 生成，所以 exe 右键「属性 → 详细信息」里的版本号和产品名永远和程序内一致，不用手工维护第二份
 - 两种产物的 `--workpath` / `--specpath` 分开（`build\onefile`、`build\onedir`），否则第二次打包会捡到上一次的中间件
+- `--collect-all winrt`：截图翻译用的 pywinrt 是在函数里延迟导入的，且带自己的 PyInstaller hook（`winrt\__pyinstaller`），不 collect 就会漏 `_winrt.pyd`，现象是"点截图翻译没反应"。`build.ps1` 里已经写上，删了会复发
 
-打包后必须用真机验证一次 `--selftest`，它会把模块导入、UIA 枚举、热键解析、热键实测的结果写进 `selftest.log`（目录版写在它自己那一层）。
+打包后必须用真机验证一次 `--selftest`，它会把模块导入、UIA 枚举、热键解析、热键实测、朗读音色、OCR 语言包和一次真实识别写进 `selftest.log`（目录版写在它自己那一层）。
+
+发一个版本就这四步：
+
+```powershell
+.\build.ps1                      # 出两个包 + SHA256SUMS.txt
+.\dist\Glint.exe --selftest      # 单文件版自检
+.\dist\Glint\Glint.exe --selftest # 目录版自检
+# 然后打 tag、传两个包和 SHA256SUMS.txt
+```
 
 ---
 

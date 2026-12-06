@@ -839,6 +839,14 @@ class App:
             rid, pending["target"], pending.get("text", ""), result=result, notice=notice,
         )
 
+        # 一行把"这次谁翻的、多慢、翻成什么语言"记全：以后用户说"刚才很慢"
+        # 或者"翻出来是错的"，翻日志就能直接看到，不用再猜
+        logging.info(
+            "完成 rid=%s engine=%s %sms %s字 -> %s",
+            rid, result.engine or "?", result.elapsed_ms,
+            len(result.text or ""), result.target_lang,
+        )
+
         self._record_history(pending, result)
 
         # 自动朗读：只读译文，不读搜索结果（代码念出来没意义，还吵）
@@ -1190,6 +1198,8 @@ class App:
             self.speaker.shutdown()
         except Exception:
             pass
+        # 有这个收尾行，日志里才分得清"自己退的"和"被任务管理器杀的"
+        logging.info("正常退出 pid=%s", os.getpid())
         try:
             self.root.quit()
         except Exception:
@@ -1287,6 +1297,9 @@ def setup_logging() -> None:
         sys.version.split()[0],
         BASE_DIR,
     )
+    # 记 pid：正常退出会写一行"正常退出 pid="，任务管理器杀掉则没有。
+    # 有了这两个锚点，"上次是被杀还是自己退的"就不用再猜。
+    logging.info("pid %s", os.getpid())
 
 
 def run_selftest() -> int:

@@ -26,8 +26,16 @@ FAVORITES_PATH = os.path.join(STATE_DIR, "favorites.jsonl")
 MAX_ENTRIES = 500
 # 单条正文上限：搜索结果是整屏文字，不截断的话几条就能把文件撑到几 MB
 MAX_TEXT = 4000
-# 文件超过这个大小就裁一次，粗算约 1500 条
-SOFT_LIMIT_BYTES = 512 * 1024
+# 搜索结果存下来没人会回读 4000 字摘要，单独收紧到 800 字：
+# 500 条 × 800 字才是这个文件该有的量级
+MAX_DST_TEXT = 800
+# 条目数超过 TRIM_TRIGGER 才裁回 MAX_ENTRIES。
+# 原来写成"写一条 → 超 512KB 就裁 → 裁回 500 条"，条目数一过 500
+# 就变成每次翻译都重写 2~4MB 文件（机械盘上能明显感到卡）。
+# 现在攒够 50 条再裁一次，摊到每次写入几乎为 0。
+TRIM_TRIGGER = 550
+# 兜底：万一某台机器上条目都特别大（长文翻译），单条再大也不该让文件无限涨
+SOFT_LIMIT_BYTES = 4 * 1024 * 1024
 
 
 def clean_text(text: str, limit: int = MAX_TEXT) -> str:
@@ -50,11 +58,12 @@ def make_entry(
     elapsed_ms: int = 0,
 ) -> dict:
     """把一次翻译/搜索整理成一条历史记录。"""
+    dst_limit = MAX_DST_TEXT if kind == "search" else MAX_TEXT
     return {
         "ts": float(ts if ts is not None else time.time()),
         "kind": kind,
         "src": clean_text(origin),
-        "dst": clean_text(translated),
+        "dst": clean_text(translated, dst_limit),
         "src_lang": source_lang or "auto",
         "tgt_lang": target_lang or "",
         "engine": engine or "",
@@ -83,6 +92,9 @@ def _ensure_parent(path: str) -> None:
         os.makedirs(parent, exist_ok=True)
 
 
+_counts: dict[str, int] = {}
+
+
 def _iter_lines(path: str) -> Iterable[dict]:
     try:
         with open(path, "r", encoding="utf-8") as f:
@@ -103,7 +115,11 @@ def _iter_lines(path: str) -> Iterable[dict]:
 
 
 def append(entry: dict, path: str = HISTORY_PATH) -> None:
-    """追加一条历史。写失败不抛异常——历史丢一条不该影响翻译本身。"""
+    """追加一条历史。写失败不抛异常——历史丢一条不该影响翻译本身。
+
+    裁剪不再是"每次都看一眼文件大小"，而是按条目数滞后触发：
+    超过 TRIM_TRIGGER 才重写一次，摊到每次翻译的成本接近于零。
+    """
     try:
         _ensure_parent(path)
         with open(path, "a", encoding="utf-8") as f:
@@ -111,11 +127,30 @@ def append(entry: dict, path: str = HISTORY_PATH) -> None:
             f.flush()
     except OSError:
         return
+    if path in _counts:
+        _counts[path] += 1
     try:
-        if os.path.getsize(path) > SOFT_LIMIT_BYTES:
+        if _needs_trim(path):
             trim(path)
     except OSError:
         pass
+
+
+def _entry_count(path: str) -> int:
+    """当前条数。第一次问的时候数一遍文件，之后靠 append 自增。"""
+    if path not in _counts:
+        _counts[path] = sum(1 for _ in _iter_lines(path))
+    return _counts[path]
+
+
+def _needs_trim(path: str) -> bool:
+    if _entry_count(path) > TRIM_TRIGGER:
+        return True
+    # 条目数没超但单条特别大（长文翻译），也别让文件无限涨
+    try:
+        return os.path.getsize(path) > SOFT_LIMIT_BYTES
+    except OSError:
+        return False
 
 
 def load(path: str = HISTORY_PATH, limit: Optional[int] = None) -> list[dict]:
@@ -132,6 +167,7 @@ def trim(path: str = HISTORY_PATH, max_entries: Optional[int] = None) -> None:
     """只保留最后 max_entries 条，先写临时文件再替换，避免写一半崩掉。"""
     max_entries = MAX_ENTRIES if max_entries is None else max_entries
     items = list(_iter_lines(path))
+    _counts[path] = len(items)
     if len(items) <= max_entries:
         return
     tmp = path + ".tmp"
@@ -141,6 +177,7 @@ def trim(path: str = HISTORY_PATH, max_entries: Optional[int] = None) -> None:
             for obj in items[-max_entries:]:
                 f.write(json.dumps(obj, ensure_ascii=False) + "\n")
         os.replace(tmp, path)
+        _counts[path] = max_entries
     except OSError:
         try:
             os.remove(tmp)
@@ -149,6 +186,7 @@ def trim(path: str = HISTORY_PATH, max_entries: Optional[int] = None) -> None:
 
 
 def clear(path: str = HISTORY_PATH) -> None:
+    _counts.pop(path, None)
     try:
         os.remove(path)
     except FileNotFoundError:

@@ -92,6 +92,34 @@ def test_append_auto_trim_when_file_grows(tmp_path, monkeypatch):
     assert hist.load(p)[0]["src"].startswith("text-11")
 
 
+def test_append_trims_only_after_trigger(tmp_path, monkeypatch):
+    """滞后裁剪：没到 TRIM_TRIGGER 不重写文件，到了才裁回 MAX_ENTRIES。"""
+    p = str(tmp_path / "h.jsonl")
+    monkeypatch.setattr(hist, "MAX_ENTRIES", 3)
+    monkeypatch.setattr(hist, "TRIM_TRIGGER", 6)
+    monkeypatch.setattr(hist, "SOFT_LIMIT_BYTES", 10**9)   # 只测条数这一路
+
+    for i in range(6):
+        hist.append(_entry(f"t{i}", f"r{i}"), p)
+    # 6 条正好等于触发线：不裁
+    assert hist.count(p) == 6
+
+    hist.append(_entry("t6", "r6"), p)
+    # 第 7 条越过触发线，裁回 3 条
+    assert hist.count(p) == 3
+    assert hist.load(p)[0]["src"] == "t6"
+
+
+def test_search_result_text_is_shortened():
+    """搜索结果存 800 字，普通翻译还是 4000 字。"""
+    long_text = "字" * 5000
+    search = hist.make_entry("q", translated=long_text, target_lang="zh-CN", kind="search")
+    normal = hist.make_entry("q", translated=long_text, target_lang="zh-CN", kind="translate")
+    assert len(search["dst"]) == hist.MAX_DST_TEXT
+    assert len(normal["dst"]) == hist.MAX_TEXT
+    assert search["dst"].endswith("…")
+
+
 def test_clear(tmp_path):
     p = str(tmp_path / "h.jsonl")
     hist.append(_entry(), p)

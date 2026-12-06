@@ -14,8 +14,10 @@
 
 from __future__ import annotations
 
+import os
+import time
 import tkinter as tk
-from tkinter import ttk
+from tkinter import filedialog, messagebox, ttk
 from typing import Callable, Optional
 
 from langs import lang_name
@@ -159,15 +161,21 @@ class HistoryWindow:
         foot = tk.Frame(self.win, bg=t["bg"])
         foot.pack(fill="x", padx=pad, pady=(self._px(8), pad))
 
+        # 状态行单独一行：之前和按钮挤在同一行，路径一长就把「重新显示」压到「导出…」上
         self.hint = tk.Label(
             foot, text="", font=self._font(8), bg=t["bg"], fg=t["muted"], anchor="w",
         )
-        self.hint.pack(side="left", fill="x", expand=True)
+        self.hint.pack(fill="x")
 
-        self.btn_fav = self._button(foot, "收藏", self._toggle_fav, primary=False)
+        btns = tk.Frame(foot, bg=t["bg"])
+        btns.pack(fill="x", pady=(self._px(6), 0))
+
+        self.btn_fav = self._button(btns, "收藏", self._toggle_fav, primary=False)
         self.btn_fav.pack(side="left", padx=(0, self._px(8)))
-        self._button(foot, "关闭", self.close, primary=False).pack(side="right")
-        self._button(foot, "重新显示", self._replay, primary=True).pack(
+        self.btn_export = self._button(btns, "导出…", self._export_menu, primary=False)
+        self.btn_export.pack(side="left")
+        self._button(btns, "关闭", self.close, primary=False).pack(side="right")
+        self._button(btns, "重新显示", self._replay, primary=True).pack(
             side="right", padx=(0, self._px(8))
         )
 
@@ -283,7 +291,56 @@ class HistoryWindow:
             self.fav_keys.discard(key)
         self._render()
 
-    # ---------------------------------------------------------------- 关闭
+    # ---------------------------------------------------------------- 导出
+
+    def _export_menu(self) -> None:
+        """导出格式就用这两个：带得走的纯文本，和能直接导进 Anki/Excel 的表。"""
+        menu = tk.Menu(self.win, tearoff=0)
+        menu.add_command(label="文本  .txt", command=lambda: self._export("txt"))
+        menu.add_command(label="表格  .csv（制表符，Anki 可导入）",
+                         command=lambda: self._export("csv"))
+        try:
+            x = self.btn_export.winfo_rootx()
+            y = self.btn_export.winfo_rooty() + self.btn_export.winfo_height()
+            menu.tk_popup(x, y)
+        finally:
+            menu.grab_release()
+
+    def _export(self, kind: str) -> None:
+        entries = list(self.shown)
+        if not entries:
+            messagebox.showinfo("导出", "当前列表是空的，先翻几句再来。", parent=self.win)
+            return
+
+        only_fav = bool(self.var_fav.get())
+        stem = f"Glint {'生词本' if only_fav else '历史'} {time.strftime('%Y-%m-%d')}"
+        ext = ".txt" if kind == "txt" else ".csv"
+        path = filedialog.asksaveasfilename(
+            parent=self.win,
+            title="导出生词本" if only_fav else "导出翻译历史",
+            defaultextension=ext,
+            initialfile=stem + ext,
+            filetypes=[("文本文件", "*.txt")] if kind == "txt"
+            else [("CSV 表格", "*.csv")],
+        )
+        if not path:
+            return
+
+        if kind == "txt":
+            content = hist.export_txt(
+                entries, title="Glint 生词本" if only_fav else "Glint 翻译历史",
+            )
+        else:
+            content = hist.export_tsv(entries)
+
+        try:
+            # utf-8-sig：不加 BOM 的话 Excel 双击打开 csv 会是乱码
+            with open(path, "w", encoding="utf-8-sig", newline="") as f:
+                f.write(content)
+        except OSError as e:
+            messagebox.showerror("导出失败", str(e), parent=self.win)
+            return
+        self.hint.configure(text=f"已导出 {len(entries)} 条 → {os.path.basename(path)}")
 
     def close(self) -> None:
         try:

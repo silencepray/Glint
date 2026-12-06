@@ -268,3 +268,70 @@ def format_time(ts: float, now: Optional[float] = None) -> str:
     if t.tm_year == n.tm_year:
         return time.strftime("%m-%d %H:%M", t)
     return time.strftime("%Y-%m-%d %H:%M", t)
+
+
+# ---------------------------------------------------------------- 导出
+
+
+def format_ts(ts: float) -> str:
+    """导出用的完整时间：复习时要知道这条是什么时候存的。"""
+    if not ts:
+        return ""   # 老记录没有 ts 时别写出 1970 年
+    try:
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
+    except (ValueError, OSError, TypeError):
+        return ""
+
+
+def _cell(value, limit: int = 1000) -> str:
+    """导出单元格：制表符和换行会把一行拆成多列/多行，压成空格。"""
+    s = " ".join(str(value or "").split())
+    return s if len(s) <= limit else s[: limit - 1] + "…"
+
+
+def export_lines(entries: Iterable[dict], *, favorites_only: bool = False) -> list[list[str]]:
+    """导出用的行数据：原文、译文、语言对、引擎、时间。
+
+    两种格式都从这一份数据生成，避免 txt 和 csv 慢慢长歪。
+    """
+    rows: list[list[str]] = []
+    for e in entries:
+        src_lang = e.get("src_lang") or "auto"
+        rows.append([
+            _cell(e.get("src"), 4000),
+            _cell(e.get("dst"), 4000),
+            f"{src_lang}→{e.get('tgt_lang') or ''}",
+            str(e.get("engine") or ""),
+            format_ts(e.get("ts") or 0),
+        ])
+    return rows
+
+
+def export_txt(entries: Iterable[dict], *, title: str = "Glint 生词本") -> str:
+    """人看的纯文本：一条一段，原文、译文、来源各占一行。"""
+    rows = list(export_lines(entries))
+    head = [
+        title,
+        f"导出时间 {format_ts(time.time())} · 共 {len(rows)} 条",
+        "",
+    ]
+    body: list[str] = []
+    for src, dst, pair, engine, when in rows:
+        body.append(src)
+        body.append(dst)
+        meta = " · ".join(x for x in (pair, engine, when) if x)
+        body.append(meta)
+        body.append("")
+    return "\n".join(head + body)
+
+
+def export_tsv(entries: Iterable[dict]) -> str:
+    """制表符分隔：Anki / Excel 都能直接导入。
+
+    不用逗号——译文里逗号太常见，加引号又会被一些导入器当成内容。
+    """
+    header = ["原文", "译文", "语言对", "引擎", "时间"]
+    lines = ["\t".join(header)]
+    for row in export_lines(entries):
+        lines.append("\t".join(row))
+    return "\n".join(lines) + "\n"

@@ -128,6 +128,48 @@ def test_clear(tmp_path):
     hist.clear(p)   # 文件不存在也不报错
 
 
+# ------------------------------------------------------------------ 导出
+
+
+def test_export_tsv_is_tab_separated():
+    e = _entry("hello\tworld", "你 好\n世界",
+               source_lang="en", engine="baidu", ts=1767225600.0)
+    text = hist.export_tsv([e])
+    lines = text.strip().split("\n")
+    assert lines[0].split("\t") == ["原文", "译文", "语言对", "引擎", "时间"]
+    cells = lines[1].split("\t")
+    assert len(cells) == 5
+    # 制表符/换行被压成空格，否则一行会被拆成多列
+    assert cells[0] == "hello world"
+    assert cells[1] == "你 好 世界"
+    assert cells[2] == "en→zh-CN"
+    assert cells[3] == "baidu"
+
+
+def test_export_txt_has_header_and_blocks():
+    entries = [
+        _entry("apple", "苹果", source_lang="en", engine="baidu"),
+        _entry("banana", "香蕉", source_lang="en", engine="mymemory"),
+    ]
+    text = hist.export_txt(entries, title="Glint 生词本")
+    assert text.startswith("Glint 生词本")
+    assert "共 2 条" in text
+    assert "apple" in text and "苹果" in text
+    assert "banana" in text and "香蕉" in text
+    # 每个词块三行：原文、译文、来源
+    assert text.count("en→zh-CN") == 2
+
+
+def test_export_empty_is_still_valid():
+    assert "共 0 条" in hist.export_txt([])
+    assert hist.export_tsv([]).strip().split("\n") == ["原文\t译文\t语言对\t引擎\t时间"]
+
+
+def test_format_ts_handles_bad_value():
+    assert hist.format_ts(0) == ""
+    assert hist.format_ts(None) == ""
+
+
 # ------------------------------------------------------------------ 条目内容
 
 

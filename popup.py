@@ -628,7 +628,7 @@ class Popup:
             self.copy_btn.pack(side="right")
             return
 
-        if notice:
+        if notice and result is None:
             self._set_state("notice")
             self._set_result_text(notice, t["muted"])
             self.meta.configure(text="")
@@ -668,6 +668,10 @@ class Popup:
         info = f"{result.engine} · {took}"
         if result.source_lang not in ("auto", "", None):
             info += f" · {lang_name(result.source_lang)}"
+        # notice 和真实译文同时存在时（比如"来自历史记录"），
+        # 说明性文字不能盖掉译文，挂在脚注前面提示一句就够了
+        if notice and not result.skipped:
+            info = f"{notice} · {info}" if info else notice
         self.meta.configure(text=info)
 
     # ---------------------------------------------------------------- 动效

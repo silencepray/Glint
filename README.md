@@ -12,6 +12,7 @@
 - 托盘常驻，一键暂停
 - 可开机自启，开关在设置里
 - `Ctrl+/` 直接搜选中的词，前几条结果（标题 + 摘要）在浮窗里看，不弹浏览器
+- 翻译历史留在本地（最近 500 条），双击一条就能把当时的浮窗重新弹出来；看中哪条打个星，就是生词本
 
 ---
 
@@ -141,6 +142,20 @@ python run.py --selftest   # 环境自检，结果写到 selftest.log
 
 ---
 
+## 四之二、历史与收藏
+
+托盘右键 →「翻译历史…」：
+
+- 每翻成功一次就记一条，落在 `%LOCALAPPDATA%\Glint\history.jsonl`，只保留最近 500 条（文件超过 512 KB 时自动裁）
+- 列表一行一条：`星标 · 时间 · 语言对 · 原文开头`；顶部搜索框可以按原文、译文、引擎名筛
+- **双击一行**（或点「重新显示」）把当时那个浮窗原样弹出来，脚注会标「来自历史记录」，引擎和耗时都是当初的真实值
+- 点「收藏」打星，收起「只看收藏」就是生词本。收藏存在另一份 `favorites.jsonl` 里，历史被裁掉也不会丢
+- 翻译失败、空结果不记；历史窗口开着的时候会暂停划词触发，免得在里面选字也被翻译
+
+命令行里想清空：删掉 `%LOCALAPPDATA%\Glint\history.jsonl` 即可（收藏是另一个文件）。
+
+---
+
 ## 五、支持的语言
 
 30 种，代码顺序即下拉顺序，常用 8 种排在最前：
@@ -207,6 +222,9 @@ translator.py   翻译：三引擎 + 缓存 + 长文分段
 langs.py        30 种语言表：显示名、MyMemory 码、百度码、本地检测
 popup.py        浮窗：卡片式布局、双主题、淡入、加载动画
 settings.py     设置窗口：四选项卡（常规 / 快捷键 / 引擎 / 外观）
+history.py      历史与收藏：jsonl 读写、裁剪、搜索、时间格式化
+history_window.py 历史窗口：列表、搜索框、双击重开浮窗、打星
+paths.py        路径常量：程序目录、配置、状态目录（日志/缓存/历史）
 startup.py      开机自启：HKCU Run 键读写、路径自愈
 codegen.py      搜索：抓百度结果页（必应 RSS 兜底），抽标题 + 摘要
 theme.py        色板、混色、跟随系统深浅色
@@ -236,6 +254,7 @@ python -m pytest            # 只跑测试，约 2 秒
 | `tests/test_config.py` | `deep_merge()` 合并语义、老配置 `hotkeys.code` 清理、配置损坏回退、`last_version` 记录、`_skip_point` 边界 |
 | `tests/test_codegen.py` | `query_of()` 补词规则（前缀/后缀/普通搜索/已含语言名）、`search_url()` 各引擎 |
 | `tests/test_hotkeys.py` | `format_combo()` / `normalize_combo()` 写法转换、`combo_from_press()` 按键换算、`validate_hotkeys()` 重复/无修饰/撞车校验 |
+| `tests/test_history.py` | 历史追加与倒序读取、坏行跳过、超过 500 条裁剪、收藏增删幂等、搜索命中、时间格式（今天/昨天/跨年） |
 
 加新功能时顺手补一条：这几个函数都是"改了不报错、但行为会悄悄变"的类型。
 
@@ -299,6 +318,9 @@ python -m pytest            # 只跑测试，约 2 秒
 **托盘图标不见了**
 Windows 会把新图标折叠进「隐藏的图标」里。点任务栏的 `^` 找到它，拖到显眼位置即可。
 
+**历史里找不到刚才那条**
+只记成功的翻译。失败、空结果、以及从历史里重新弹出来的那些（避免自己抄自己）都不额外记一条。
+
 **想开机自启**
 Win+R 输入 `shell:startup`，把 exe 的快捷方式丢进去。
 
@@ -306,6 +328,6 @@ Win+R 输入 `shell:startup`，把 exe 的快捷方式丢进去。
 
 ## 十、卸载
 
-删掉 exe 所在文件夹即可。程序写入的位置只有三处：exe 同目录的 `config.json`、`%LOCALAPPDATA%\Glint\`（日志与缓存）、以及开启开机自启时的一条 `HKCU\...\Run` 注册表项。没有安装程序、没有后台服务。
+删掉 exe 所在文件夹即可。程序写入的位置只有三处：exe 同目录的 `config.json`、`%LOCALAPPDATA%\Glint\`（日志、缓存、翻译历史 `history.jsonl` 与收藏 `favorites.jsonl`）、以及开启开机自启时的一条 `HKCU\...\Run` 注册表项。没有安装程序、没有后台服务。
 
 如果开过自启，先在托盘菜单里关掉，或手动删掉 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `Glint` 项，否则下次登录会出现一条指向已删除文件的启动项（不会报错，只是失效残留）。

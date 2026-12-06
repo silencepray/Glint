@@ -29,6 +29,7 @@
 启动：
     python run.py            常驻后台，托盘图标
     python run.py --settings 直接打开设置窗口
+    python run.py --history  直接打开翻译历史
 
 快捷键：Ctrl+Alt+T 中文 / E 英文 / J 日文 / S 设置 / R 重载 / Q 退出
 """
@@ -49,35 +50,17 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
+from paths import (
+    BASE_DIR,
+    COMTYPES_CACHE,
+    CONFIG_PATH,
+    CRASH_PATH,
+    LOG_PATH,
+    STATE_DIR,
+)
+import history as hist
 from translator import Result, build_engine, detect_lang
 from version import APP_NAME, __version__
-
-# 打包成 exe 后 __file__ 指向临时解压目录，配置和日志必须放在 exe 旁边
-if getattr(sys, "frozen", False):
-    BASE_DIR = os.path.dirname(os.path.abspath(sys.executable))
-else:
-    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-
-CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
-
-# 日志和缓存不放 dist：build.ps1 清理 dist 时会把用户日志一起删掉，
-# 而且 dist 目录里的写入更容易被杀软误判。统一收到 %LOCALAPPDATA%\Glint。
-STATE_DIR = os.path.join(
-    os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "Glint"
-)
-try:
-    os.makedirs(STATE_DIR, exist_ok=True)
-except Exception:
-    STATE_DIR = BASE_DIR
-
-LOG_PATH = os.path.join(STATE_DIR, "translator.log")
-CRASH_PATH = os.path.join(STATE_DIR, "crash.log")
-
-# comtypes 缓存：onefile 每次启动的 _MEIPASS 目录都是新的，
-# 不固定的话每次都新建一个临时缓存目录（还会重新生成 py）。
-# 实测随包已经带了生成好的模块，所以省下的是每次启动的建目录动作
-# 和"往临时目录写文件"这个杀软误报的常见诱因，不是秒级收益。
-COMTYPES_CACHE = os.path.join(STATE_DIR, "comtypes_cache")
 
 
 def setup_comtypes_cache() -> None:
@@ -348,6 +331,7 @@ class App:
         self.suspended = False
         self.paused = False
         self.settings_win = None
+        self.history_win = None
         self.tray = None
 
         self.root = tk.Tk()
@@ -559,6 +543,8 @@ class App:
             self._reload()
         elif kind == "settings":
             self._open_settings()
+        elif kind == "history":
+            self._open_history()
         elif kind == "toggle_pause":
             self._toggle_pause()
         elif kind == "trigger":
@@ -745,6 +731,30 @@ class App:
             rid, pending["target"], pending.get("text", ""), result=result, notice=notice,
         )
 
+        self._record_history(pending, result)
+
+    def _record_history(self, pending: dict, result) -> None:
+        """成功出结果时才落一条历史。
+
+        写历史永远不能影响翻译本身——所以这里整体吞异常。
+        译不出东西（空结果）也不记，否则历史上全是空气。
+        """
+        text = (result.text or "").strip()
+        if not text:
+            return
+        try:
+            hist.append(hist.make_entry(
+                pending.get("text", ""),
+                translated=text,
+                target_lang=result.target_lang,
+                source_lang=result.source_lang,
+                engine=result.engine,
+                kind="search" if pending.get("action") == "search" else "translate",
+                elapsed_ms=result.elapsed_ms,
+            ))
+        except Exception:
+            logging.exception("写翻译历史失败")
+
     def _on_error(self, ev: dict) -> None:
         rid = ev["rid"]
         pending = self._pending.pop(rid, None)
@@ -820,8 +830,62 @@ class App:
         )
 
     def _on_settings_closed(self) -> None:
-        self.suspended = False
         self.settings_win = None
+        # 历史窗口可能还开着，别把划词触发提前恢复
+        self.suspended = self.history_win is not None
+
+    # ------------------------------------------------------------ 历史
+
+    def _open_history(self) -> None:
+        """托盘「翻译历史…」。与设置窗口一样，打开期间暂停划词触发。"""
+        if self.history_win is not None:
+            try:
+                if self.history_win.win.winfo_exists():
+                    self.history_win.win.deiconify()
+                    self.history_win.win.lift()
+                    self.history_win.win.focus_force()
+                    return
+            except tk.TclError:
+                pass
+
+        from history_window import HistoryWindow
+
+        self.suspended = True
+        try:
+            self.history_win = HistoryWindow(
+                self.root, self.cfg,
+                on_replay=self._replay_history,
+                on_closed=self._on_history_closed,
+            )
+        except Exception:
+            self.suspended = False
+            logging.exception("打开翻译历史失败")
+
+    def _on_history_closed(self) -> None:
+        self.history_win = None
+        self.suspended = self.settings_win is not None
+
+    def _replay_history(self, entry: dict) -> None:
+        """双击历史行：把当时那条结果原样重新弹一遍。
+
+        走的是 popup.show(..., result=...)，和正常翻译共用渲染路径，
+        所以复制、主题、自动收起的行为完全一致。
+        """
+        try:
+            x, y = self.root.winfo_pointerxy()
+            result = Result(
+                text=entry.get("dst", ""),
+                target_lang=entry.get("tgt_lang") or "zh-CN",
+                source_lang=entry.get("src_lang") or "auto",
+                engine=entry.get("engine", ""),
+                elapsed_ms=int(entry.get("ms", 0) or 0),
+            )
+            self.popup.show(
+                entry.get("src", ""), result.target_lang, (x, y),
+                result=result, source_lang=result.source_lang, notice="来自历史记录",
+            )
+        except Exception:
+            logging.exception("重新显示历史记录失败")
 
     def _toggle_pause(self) -> None:
         self.paused = not self.paused
@@ -894,6 +958,7 @@ class App:
                 lambda *a: self.events.put({"kind": "toggle_pause"}),
             ),
             pystray.MenuItem("打开配置目录", lambda *a: self._open_config_dir()),
+            pystray.MenuItem("翻译历史…", lambda *a: self.events.put({"kind": "history"})),
             pystray.MenuItem("打开日志目录", lambda *a: self._open_log_dir()),
             pystray.MenuItem("关于 Glint…", lambda *a: self._about()),
             pystray.Menu.SEPARATOR,
@@ -1032,7 +1097,7 @@ class App:
         # 签名由 tkinter 决定，不能省参数；这里不做任何恢复，写完日志继续跑
         report_crash(exc_type, exc, tb, "界面回调")
 
-    def run(self, open_settings_first: bool = False) -> None:
+    def run(self, open_settings_first: bool = False, open_history_first: bool = False) -> None:
         self.start_listeners()
         self.start_tray()
         # tkinter 回调里抛的异常默认只往 stderr 打（打包后是 None，等于吞掉）
@@ -1040,6 +1105,8 @@ class App:
         self.root.after(30, self._poll)
         if open_settings_first:
             self.root.after(250, self._open_settings)
+        if open_history_first:
+            self.root.after(250, self._open_history)
         try:
             self.root.mainloop()
         finally:
@@ -1182,6 +1249,19 @@ def run_selftest() -> int:
     except Exception as e:
         rec(f"engine            : FAIL {e}")
 
+    rec("")
+    try:
+        import history as _hist
+
+        import history_window  # noqa: F401  打包漏了会在这里先炸，不用等点开菜单
+
+        rec(
+            f"history           : {_hist.count()} 条 / 收藏 {len(_hist.favorites())} 条"
+            f"（{_hist.HISTORY_PATH}）"
+        )
+    except Exception as e:
+        rec(f"history           : FAIL {e}")
+
     text = "\n".join(lines)
     out = os.path.join(BASE_DIR, "selftest.log")
     try:
@@ -1263,7 +1343,10 @@ def main() -> int:
             if not k.startswith("_"):
                 print(f"  {k:>9}  {v}")
 
-    app.run(open_settings_first="--settings" in sys.argv)
+    app.run(
+        open_settings_first="--settings" in sys.argv,
+        open_history_first="--history" in sys.argv,
+    )
     return 0
 
 

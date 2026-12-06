@@ -1,0 +1,232 @@
+# -*- coding: utf-8 -*-
+"""翻译历史与收藏。
+
+设计取舍：
+1. 追加写 jsonl，不做数据库。历史是"看一眼就走"的数据，SQLite 要多带
+   一个依赖、还要考虑文件锁；一行一个 json 最省事，坏行也只是丢一条。
+2. 历史只保留最近 MAX_ENTRIES 条。裁剪不放在每次写入之后（每次都重写文件
+   在机械盘上会明显卡），而是等文件超过 SOFT_LIMIT_BYTES 再重写一次。
+3. 收藏单独一个文件，不塞进历史条目里的一个字段——否则取消收藏要重写历史、
+   历史裁剪时还得小心别裁掉收藏。分开存以后收藏天然就是生词本。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import time
+from typing import Iterable, Optional
+
+from paths import STATE_DIR
+
+HISTORY_PATH = os.path.join(STATE_DIR, "history.jsonl")
+FAVORITES_PATH = os.path.join(STATE_DIR, "favorites.jsonl")
+
+MAX_ENTRIES = 500
+# 单条正文上限：搜索结果是整屏文字，不截断的话几条就能把文件撑到几 MB
+MAX_TEXT = 4000
+# 文件超过这个大小就裁一次，粗算约 1500 条
+SOFT_LIMIT_BYTES = 512 * 1024
+
+
+def clean_text(text: str, limit: int = MAX_TEXT) -> str:
+    """统一换行、去掉首尾空白、超长截断。"""
+    s = str(text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if len(s) > limit:
+        s = s[: limit - 1] + "…"
+    return s
+
+
+def make_entry(
+    origin: str,
+    *,
+    translated: str,
+    target_lang: str,
+    source_lang: str = "auto",
+    engine: str = "",
+    kind: str = "translate",
+    ts: Optional[float] = None,
+    elapsed_ms: int = 0,
+) -> dict:
+    """把一次翻译/搜索整理成一条历史记录。"""
+    return {
+        "ts": float(ts if ts is not None else time.time()),
+        "kind": kind,
+        "src": clean_text(origin),
+        "dst": clean_text(translated),
+        "src_lang": source_lang or "auto",
+        "tgt_lang": target_lang or "",
+        "engine": engine or "",
+        "ms": int(elapsed_ms or 0),
+    }
+
+
+def entry_key(entry: dict) -> str:
+    """收藏用的身份：同样原文 + 同样目标语言 + 同样结果，算同一条。
+
+    用哈希而不是直接把原文拼成 key，是因为搜索结果的正文很长，
+    当字典键既费内存又不好写进文件。
+    """
+    raw = "\x1f".join(
+        [str(entry.get("src", "")), str(entry.get("dst", "")), str(entry.get("tgt_lang", ""))]
+    )
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+# ---------------------------------------------------------------- 读写
+
+
+def _ensure_parent(path: str) -> None:
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+
+def _iter_lines(path: str) -> Iterable[dict]:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue  # 断电写了半行，跳过就行
+                if isinstance(obj, dict):
+                    yield obj
+    except FileNotFoundError:
+        return
+    except OSError:
+        return
+
+
+def append(entry: dict, path: str = HISTORY_PATH) -> None:
+    """追加一条历史。写失败不抛异常——历史丢一条不该影响翻译本身。"""
+    try:
+        _ensure_parent(path)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            f.flush()
+    except OSError:
+        return
+    try:
+        if os.path.getsize(path) > SOFT_LIMIT_BYTES:
+            trim(path)
+    except OSError:
+        pass
+
+
+def load(path: str = HISTORY_PATH, limit: Optional[int] = None) -> list[dict]:
+    """读历史，最新的在前。limit 默认取 MAX_ENTRIES。"""
+    limit = MAX_ENTRIES if limit is None else limit
+    items = list(_iter_lines(path))
+    if limit and len(items) > limit:
+        items = items[-limit:]
+    items.reverse()
+    return items
+
+
+def trim(path: str = HISTORY_PATH, max_entries: Optional[int] = None) -> None:
+    """只保留最后 max_entries 条，先写临时文件再替换，避免写一半崩掉。"""
+    max_entries = MAX_ENTRIES if max_entries is None else max_entries
+    items = list(_iter_lines(path))
+    if len(items) <= max_entries:
+        return
+    tmp = path + ".tmp"
+    try:
+        _ensure_parent(path)
+        with open(tmp, "w", encoding="utf-8") as f:
+            for obj in items[-max_entries:]:
+                f.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def clear(path: str = HISTORY_PATH) -> None:
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
+
+
+def count(path: str = HISTORY_PATH) -> int:
+    return sum(1 for _ in _iter_lines(path))
+
+
+# ---------------------------------------------------------------- 收藏
+
+
+def favorites(path: str = FAVORITES_PATH) -> list[dict]:
+    """读收藏，最新的在前。"""
+    items = list(_iter_lines(path))
+    items.reverse()
+    return items
+
+
+def favorite_keys(path: str = FAVORITES_PATH) -> set[str]:
+    return {entry_key(e) for e in _iter_lines(path)}
+
+
+def is_favorite(entry: dict, path: str = FAVORITES_PATH) -> bool:
+    return entry_key(entry) in favorite_keys(path)
+
+
+def toggle_favorite(entry: dict, path: str = FAVORITES_PATH) -> bool:
+    """加收藏或取消，返回操作后是不是收藏状态。"""
+    key = entry_key(entry)
+    items = list(_iter_lines(path))
+    kept = [e for e in items if entry_key(e) != key]
+    if len(kept) == len(items):
+        kept.append(entry)
+        added = True
+    else:
+        added = False
+    try:
+        _ensure_parent(path)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            for obj in kept:
+                f.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        os.replace(tmp, path)
+    except OSError:
+        return is_favorite(entry, path)
+    return added
+
+
+# ---------------------------------------------------------------- 展示
+
+
+def match(entry: dict, keyword: str) -> bool:
+    """搜索：原文、译文、引擎名任一命中即可，不区分大小写。"""
+    kw = (keyword or "").strip().lower()
+    if not kw:
+        return True
+    blob = " ".join(
+        str(entry.get(k, "")) for k in ("src", "dst", "engine", "tgt_lang", "src_lang")
+    ).lower()
+    return kw in blob
+
+
+def format_time(ts: float, now: Optional[float] = None) -> str:
+    """今天只给时分，昨天写"昨天"，今年省年份，跨年才写全。"""
+    now = time.time() if now is None else now
+    try:
+        t = time.localtime(ts)
+        n = time.localtime(now)
+    except (ValueError, OSError):
+        return ""
+    if (t.tm_year, t.tm_yday) == (n.tm_year, n.tm_yday):
+        return time.strftime("%H:%M", t)
+    if t.tm_year == n.tm_year and t.tm_yday == n.tm_yday - 1:
+        return time.strftime("昨天 %H:%M", t)
+    if t.tm_year == n.tm_year:
+        return time.strftime("%m-%d %H:%M", t)
+    return time.strftime("%Y-%m-%d %H:%M", t)

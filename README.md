@@ -254,6 +254,7 @@ theme.py        色板、混色、跟随系统深浅色
 version.py      版本号（唯一来源）
 config.json     配置（首次运行自动生成）
 make_icon.py    生成 assets/app.ico
+make_versionfile.py 生成 build/version_info.txt（exe 属性里的版本号/产品名）
 build.ps1       一键打包
 ```
 
@@ -280,6 +281,7 @@ python -m pytest            # 只跑测试，约 2 秒
 | `tests/test_history.py` | 历史追加与倒序读取、坏行跳过、超过 500 条裁剪、收藏增删幂等、搜索命中、时间格式（今天/昨天/跨年） |
 | `tests/test_compare.py` | 对照引擎名解析（空 / 与主引擎相同 / 大小写）、`build_engine()` 换名建引擎、建不起来时返回 None 不抛 |
 | `tests/test_uia_skip.py` | UIA 连续失败计数、达阈值后跳过、成功清零、按进程隔离、手动重置 |
+| `tests/test_versionfile.py` | 版本号补齐/截断到四段、各字符串字段齐全、生成的是合法 Python 文本、中文语言表 |
 
 加新功能时顺手补一条：这几个函数都是"改了不报错、但行为会悄悄变"的类型。
 
@@ -291,6 +293,7 @@ python -m pytest            # 只跑测试，约 2 秒
 - `--hidden-import pystray._win32`、`pynput.keyboard._win32`、`pynput.mouse._win32`（这三个后端是动态导入的，不声明会运行时缺件）
 - `--collect-submodules comtypes`（UIA 依赖 comtypes 生成的包装）
 - `--icon` 必须传**绝对路径**：`--specpath build` 会把相对路径解析到 `build\` 下面
+- `--version-file build\version_info.txt`：由 `make_versionfile.py` 按 `version.py` 生成，所以 exe 右键「属性 → 详细信息」里的版本号和产品名永远和程序内一致，不用手工维护第二份
 
 打包后必须用真机验证一次 `--selftest`，它会把模块导入、UIA 枚举、热键解析、热键实测的结果写进 `selftest.log`。
 
@@ -299,7 +302,8 @@ python -m pytest            # 只跑测试，约 2 秒
 ## 九、常见问题
 
 **怎么知道装的是哪一版**
-三个地方都能看，内容一致（版本号只在 `version.py` 里写一次）：
+四个地方都能看，内容一致（版本号只在 `version.py` 里写一次）：
+- 鼠标右键 exe →「属性 → 详细信息」：文件版本、产品名称、产品说明
 - 托盘右键 → 「关于 Glint…」：版本、程序目录、配置路径、日志路径、运行方式
 - 命令行 `Glint.exe --version`（源码版 `python run.py --version`）
 - `translator.log` 的第一行：`Glint 1.3.0 启动 · 打包 exe · Python 3.14.4 · ...`

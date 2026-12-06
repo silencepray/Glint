@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import html
 import json
+import logging
 import re
 import time
 import urllib.error
@@ -484,6 +485,30 @@ def build_compare_engine(cfg: dict) -> Optional["BaseEngine"]:
         return build_engine(cfg, name=name)
     except TranslationError:
         return None
+
+
+def translate_with_fallback(
+    engine: BaseEngine,
+    fallback: Optional[BaseEngine],
+    text: str,
+    target_lang: str,
+) -> tuple[Result, bool]:
+    """主引擎失败时，用配好的第二个引擎再试一次。
+
+    返回 (结果, 是否用了兜底)。只对 TranslationError 兜底——网络超时、
+    限流、密钥失效都属于这一类；其它异常是真 bug，吞掉只会更难查。
+    fallback 也失败时把它的错误抛出去，因为那句错误通常更接近用户能懂的原因。
+    """
+    try:
+        return engine.translate(text, target_lang), False
+    except TranslationError as e:
+        if fallback is None:
+            raise
+        logging.warning("主引擎 %s 失败，改用 %s 兜底：%s",
+                        getattr(engine, "name", "?"), getattr(fallback, "name", "?"), e)
+        result = fallback.translate(text, target_lang)
+        logging.info("兜底成功：%s %sms", result.engine, result.elapsed_ms)
+        return result, True
 
 
 # --------------------------------------------------------------------------

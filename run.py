@@ -66,6 +66,7 @@ from translator import (
     build_engine,
     compare_engine_name,
     detect_lang,
+    translate_with_fallback,
 )
 from version import APP_NAME, __version__
 
@@ -709,13 +710,21 @@ class App:
             })
 
             try:
+                used_fallback = False
                 if action == "search":
                     import codegen
 
                     result = codegen.search(text, self.cfg)
                 else:
-                    result = self.engine.translate(text, target)
-                self.events.put({"kind": "done", "rid": rid, "result": result})
+                    # 主引擎挂了就换配好的第二个顶上：免费公共接口最容易限流，
+                    # 用户不该为了这个再点一次"重试"
+                    result, used_fallback = translate_with_fallback(
+                        self.engine, self.compare_engine, text, target,
+                    )
+                self.events.put({
+                    "kind": "done", "rid": rid, "result": result,
+                    "fallback": used_fallback,
+                })
             except Exception as e:
                 from translator import TranslationError
 
@@ -729,7 +738,8 @@ class App:
 
             # 对照引擎：串行再翻一遍（并发打同一家接口最容易撞限流）。
             # 主译文已经先发出去了，用户不用等第二个。
-            if action != "search" and self.compare_engine is not None:
+            # 兜底那次本身就是对照引擎给的，再"对照"一遍没有意义。
+            if action != "search" and self.compare_engine is not None and not used_fallback:
                 try:
                     second = self.compare_engine.translate(text, target)
                     self.events.put({"kind": "compare", "rid": rid, "result": second})
@@ -829,11 +839,14 @@ class App:
         result = ev["result"]
         # 源语言和目标语言相同时，引擎是按"原样返回"处理的。
         # 如果不解释一句，用户看到译文和原文一模一样，会以为程序坏了。
-        notice = ""
+        notices: list[str] = []
+        if ev.get("fallback"):
+            notices.append(f"主引擎失败，已用 {result.engine or '备用引擎'} 兜底")
         if result.source_lang == result.target_lang:
             from langs import lang_name
 
-            notice = f"原文已经是{lang_name(result.target_lang)}，无需翻译"
+            notices.append(f"原文已经是{lang_name(result.target_lang)}，无需翻译")
+        notice = " · ".join(notices)
 
         self.popup.update_in_place(
             rid, pending["target"], pending.get("text", ""), result=result, notice=notice,

@@ -70,3 +70,57 @@ def test_build_engine_name_override():
 def test_build_engine_unknown_raises():
     with pytest.raises(tr.TranslationError):
         tr.build_engine(cfg("mymemory"), name="no-such-engine")
+
+
+# ---------------------------------------------------------------- 主引擎失败兜底
+
+
+class _Ok(tr.BaseEngine):
+    name = "ok"
+
+    def __init__(self, text="译文"):
+        self.text = text
+
+    def translate(self, text, target_lang, source_lang="auto"):
+        return tr.Result(text=self.text, target_lang=target_lang, engine=self.name)
+
+
+class _Boom(tr.BaseEngine):
+    name = "boom"
+
+    def translate(self, text, target_lang, source_lang="auto"):
+        raise tr.TranslationError("接口限流")
+
+
+def test_fallback_not_used_when_primary_works():
+    result, used = tr.translate_with_fallback(_Ok("主"), _Ok("备"), "hi", "zh-CN")
+    assert result.text == "主"
+    assert used is False
+
+
+def test_fallback_used_when_primary_fails():
+    result, used = tr.translate_with_fallback(_Boom(), _Ok("备"), "hi", "zh-CN")
+    assert result.text == "备"
+    assert used is True
+
+
+def test_no_fallback_configured_reraises():
+    with pytest.raises(tr.TranslationError):
+        tr.translate_with_fallback(_Boom(), None, "hi", "zh-CN")
+
+
+def test_fallback_failure_reports_its_own_error():
+    with pytest.raises(tr.TranslationError, match="接口限流"):
+        tr.translate_with_fallback(_Boom(), _Boom(), "hi", "zh-CN")
+
+
+def test_unexpected_exception_is_not_hidden():
+    class Weird(tr.BaseEngine):
+        name = "weird"
+
+        def translate(self, text, target_lang, source_lang="auto"):
+            raise ValueError("代码 bug")
+
+    # 只兜 TranslationError：别的异常说明是真 bug，不能拿备用引擎遮住
+    with pytest.raises(ValueError):
+        tr.translate_with_fallback(Weird(), _Ok(), "hi", "zh-CN")

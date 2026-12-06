@@ -24,6 +24,7 @@ from langs import lang_name
 from popup import dpi_scale
 from theme import palette, resolve_theme
 import history as hist
+from version import APP_TITLE
 
 FONT = "Microsoft YaHei UI"
 
@@ -65,7 +66,7 @@ class HistoryWindow:
         self.shown: list[dict] = []
 
         self.win = tk.Toplevel(root)
-        self.win.title("Glint · 翻译历史")
+        self.win.title(f"{APP_TITLE} — 翻译历史")
         self.win.configure(bg=self.t["bg"])
         self.win.protocol("WM_DELETE_WINDOW", self.close)
         try:

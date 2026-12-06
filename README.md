@@ -1,4 +1,4 @@
-# Glint · 划词翻译器
+# Glint · 划词翻译
 
 > 选中即译 —— 一个常驻托盘的 Windows 划词翻译小工具。
 > Windows / Python · single-file exe, no API key required.

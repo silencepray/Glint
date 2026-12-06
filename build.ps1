@@ -121,7 +121,7 @@ foreach ($r in $results) {
 
 $exeForVersion = if ($doOnefile) { Join-Path $PSScriptRoot "dist\Glint.exe" } else { Join-Path $PSScriptRoot "dist\Glint\Glint.exe" }
 $vi = (Get-Item -LiteralPath $exeForVersion).VersionInfo
-Write-Host "版本资源：$($vi.FileVersion) · $($vi.ProductName) · $($vi.FileDescription)" -ForegroundColor Green
+Write-Host "版本资源：$($vi.FileVersion) · $($vi.ProductName) · $($vi.InternalName).exe" -ForegroundColor Green
 
 # 校验文件：发到网盘/群里，对方下完能核对是不是同一个包
 $sums = Join-Path $PSScriptRoot "dist\SHA256SUMS.txt"

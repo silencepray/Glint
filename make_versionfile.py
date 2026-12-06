@@ -11,11 +11,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from version import APP_NAME, VERSION_TUPLE
+from version import APP_NAME, APP_TITLE, VERSION_TUPLE
 
 OUT_PATH = Path(__file__).resolve().parent / "build" / "version_info.txt"
 
-FILE_DESCRIPTION = "Glint 划词翻译"
+FILE_DESCRIPTION = APP_TITLE
+PRODUCT_NAME = APP_TITLE
 COMPANY = "silencepray"
 COPYRIGHT = "Copyright (C) 2026 silencepray"
 # 2052 = 简体中文, 1200 = Unicode，拼成 "080404b0" 交给 StringTable
@@ -45,7 +46,7 @@ VSVersionInfo(
           StringStruct('InternalName', '{app}'),
           StringStruct('LegalCopyright', '{copyright}'),
           StringStruct('OriginalFilename', '{app}.exe'),
-          StringStruct('ProductName', '{app}'),
+          StringStruct('ProductName', '{product}'),
           StringStruct('ProductVersion', '{ver_str}')
         ]
       )
@@ -71,6 +72,7 @@ def render(version: str = ".".join(str(n) for n in VERSION_TUPLE)) -> str:
         desc=FILE_DESCRIPTION,
         ver_str=version,
         app=APP_NAME,
+        product=PRODUCT_NAME,
         copyright=COPYRIGHT,
     )
 

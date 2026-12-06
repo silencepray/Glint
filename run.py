@@ -70,7 +70,7 @@ from translator import (
     detect_lang,
     translate_with_fallback,
 )
-from version import APP_NAME, __version__
+from version import APP_TITLE, __version__
 
 
 def setup_comtypes_cache() -> None:
@@ -272,7 +272,7 @@ def _notify_crash() -> None:
         return
     try:
         icon.notify(f"详情已写入 {CRASH_PATH}\n托盘菜单「打开日志目录」可查看",
-                    title=f"{APP_NAME} 出错了")
+                    title=f"{APP_TITLE} 出错了")
     except Exception:
         pass
 
@@ -291,7 +291,7 @@ def report_crash(exc_type, exc, tb, where: str) -> None:
 
     head = (
         f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} · "
-        f"{APP_NAME} {__version__} · {where} =====\n"
+        f"{APP_TITLE} {__version__} · {where} =====\n"
     )
     try:
         # 只留上一份，免得崩溃循环把 crash.log 写成无限大
@@ -1219,13 +1219,13 @@ class App:
             pystray.MenuItem("截图翻译…", lambda *a: self.events.put({"kind": "ocr"})),
             pystray.MenuItem("翻译历史…", lambda *a: self.events.put({"kind": "history"})),
             pystray.MenuItem("打开日志目录", lambda *a: self._open_log_dir()),
-            pystray.MenuItem("关于 Glint…", lambda *a: self._about()),
+            pystray.MenuItem(f"关于 {APP_TITLE}…", lambda *a: self._about()),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("退出", lambda *a: self.events.put({"kind": "quit"}))
         )
 
         try:
-            self.tray = pystray.Icon("doubao_translator", image, "Glint · 划词翻译", menu)
+            self.tray = pystray.Icon("doubao_translator", image, APP_TITLE, menu)
             threading.Thread(target=self.tray.run, daemon=True, name="tray").start()
         except Exception:
             logging.exception("启动托盘失败")
@@ -1257,7 +1257,7 @@ class App:
             return
         msg = f"{what}（从 {old} 升级）" if what else f"从 {old} 升级，暂无版本说明"
         try:
-            icon.notify(msg, title=f"{APP_NAME} 已更新到 {__version__}")
+            icon.notify(msg, title=f"{APP_TITLE} 已更新到 {__version__}")
         except Exception:
             # 气泡弹不出来不影响使用（系统通知被关了、专注助手开着都会这样）
             logging.warning("升级气泡没弹出来", exc_info=True)
@@ -1268,7 +1268,7 @@ class App:
 
         cfg_path = CONFIG_PATH
         lines = [
-            f"{APP_NAME} {__version__}",
+            f"{APP_TITLE} {__version__}",
         ]
         what = changelog.bullets(__version__, limit=5)
         if what:
@@ -1281,7 +1281,7 @@ class App:
             f"运行方式：{'打包 exe' if getattr(sys, 'frozen', False) else '源码'}（Python {sys.version.split()[0]}）",
         ]
         try:
-            messagebox.showinfo(f"关于 {APP_NAME}", "\n".join(lines), parent=self.root)
+            messagebox.showinfo(f"关于 {APP_TITLE}", "\n".join(lines), parent=self.root)
         except Exception:
             logging.exception("显示关于窗口失败")
 
@@ -1443,7 +1443,7 @@ def setup_logging() -> None:
     # 日志首行固定记版本和运行方式：用户发来的日志一眼能看出装的是哪版、跑的哪种形态
     logging.info(
         "%s %s 启动 · %s · Python %s · %s",
-        APP_NAME,
+        APP_TITLE,
         __version__,
         "打包 exe" if getattr(sys, "frozen", False) else "源码运行",
         sys.version.split()[0],
@@ -1467,7 +1467,7 @@ def run_selftest() -> int:
     def rec(msg: str) -> None:
         lines.append(msg)
 
-    rec(f"glint    : {APP_NAME} {__version__}")
+    rec(f"glint    : {APP_TITLE} {__version__}")
     rec(f"python   : {sys.version.split()[0]}")
     rec(f"frozen   : {getattr(sys, 'frozen', False)}")
     rec(f"base_dir : {BASE_DIR}")
@@ -1586,7 +1586,7 @@ def run_selftest() -> int:
                 from PIL import Image, ImageDraw, ImageFont
 
                 probe = Image.new("RGB", (420, 70), "white")
-                ImageDraw.Draw(probe).text((8, 8), "Glint OCR 1.4.0", fill="black",
+                ImageDraw.Draw(probe).text((8, 8), f"Glint OCR {__version__}", fill="black",
                                            font=ImageFont.load_default(28))
                 got = ocr.read_text(probe, ocr.preferred_language())
                 rec(f"ocr 实测          : {got!r}")
@@ -1617,7 +1617,7 @@ def main() -> int:
     install_crash_hooks()
 
     if "--version" in sys.argv or "-V" in sys.argv:
-        print(f"{APP_NAME} {__version__}")
+        print(f"{APP_TITLE} {__version__}")
         # 打包成无控制台 exe 时 stdout 没人看，弹个框才看得见
         if getattr(sys, "frozen", False):
             try:
@@ -1625,7 +1625,7 @@ def main() -> int:
 
                 root = tk.Tk()
                 root.withdraw()
-                messagebox.showinfo(f"关于 {APP_NAME}", f"{APP_NAME} {__version__}")
+                messagebox.showinfo(f"关于 {APP_TITLE}", f"{APP_TITLE} {__version__}")
                 root.destroy()
             except Exception:
                 pass
@@ -1649,7 +1649,7 @@ def main() -> int:
             from tkinter import messagebox
             root = tk.Tk()
             root.withdraw()
-            messagebox.showinfo("Glint", "程序已经在运行了。\n看屏幕右下角的托盘图标即可。")
+            messagebox.showinfo(APP_TITLE, "程序已经在运行了。\n看屏幕右下角的托盘图标即可。")
             root.destroy()
         except Exception:
             pass
@@ -1663,7 +1663,7 @@ def main() -> int:
             from tkinter import messagebox
             root = tk.Tk()
             root.withdraw()
-            messagebox.showerror("Glint", f"初始化失败：\n{e}")
+            messagebox.showerror(APP_TITLE, f"初始化失败：\n{e}")
             root.destroy()
         except Exception:
             pass
@@ -1672,7 +1672,7 @@ def main() -> int:
     cfg = app.cfg
     updated_from = sync_last_version(cfg)
     if not getattr(sys, "frozen", False):
-        print(f"{APP_NAME} {__version__} 已启动（托盘运行，按 Ctrl+Alt+Q 退出）")
+        print(f"{APP_TITLE} {__version__} 已启动（托盘运行，按 Ctrl+Alt+Q 退出）")
         print(f"  默认目标语言：{cfg.get('target_lang')}")
         for k, v in (cfg.get("hotkeys") or {}).items():
             if not k.startswith("_"):

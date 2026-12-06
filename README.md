@@ -45,7 +45,9 @@ python run.py --settings   # 直接打开设置窗口
 python run.py --selftest   # 环境自检，结果写到 selftest.log
 ```
 
-需要：Python 3.10+、`pynput`、`uiautomation`、`comtypes`、`pillow`、`pystray`。
+需要：Python 3.10+、`pynput`、`uiautomation`、`comtypes`、`pillow`、`pystray`，
+截图翻译另外要 `winrt-runtime` + `winrt-Windows.Media.Ocr`、`winrt-Windows.Graphics.Imaging`、
+`winrt-Windows.Storage.Streams`、`winrt-Windows.Globalization`（没装也能跑，只是那个功能会提示缺依赖）。
 
 ### 升级后
 
@@ -60,6 +62,7 @@ python run.py --selftest   # 环境自检，结果写到 selftest.log
 | **拖选自动** | 按住左键拖过一段文字，松手后自动翻译（默认开启） |
 | **双击选词** | 双击选中一个词，自动翻译（默认关闭） |
 | **热键** | 先选中文字，再按快捷键，立刻翻译 |
+| **截图翻译** | 按 `Ctrl+Alt+O` 框选屏幕上一块区域，认出里面的文字再翻译（图片、视频、报错弹窗、游戏界面都能用） |
 
 热键在 **设置 → 快捷键** 页里改：点一下那个键，直接按下你想用的组合，保存即生效（不用重启）。
 至少带 Ctrl 或 Alt；两个动作不能用同一个组合；留空的项不注册。
@@ -71,6 +74,7 @@ python run.py --selftest   # 环境自检，结果写到 selftest.log
 | `Ctrl+Alt+E` | 译成英文 |
 | `Ctrl+Alt+J` | 译成日文 |
 | `Ctrl+/` | 搜这个词，前 6 条结果（标题 + 摘要）直接显示在浮窗里，不弹浏览器 |
+| `Ctrl+Alt+O` | 截图翻译：框选屏幕区域，认出文字后翻译 |
 | `Ctrl+Alt+S` | 打开设置窗口 |
 | `Ctrl+Alt+R` | 重载配置 |
 | `Ctrl+Alt+Q` | 退出 |
@@ -92,6 +96,22 @@ python run.py --selftest   # 环境自检，结果写到 selftest.log
 ```json
 "search": { "engine": "baidu", "lang": "python", "lang_pos": "prefix" }
 ```
+
+### 截图翻译
+
+文字取不到的时候（图片里的字、视频字幕、某个弹窗、远端画面），直接框：
+
+1. 按 `Ctrl+Alt+O`（或托盘菜单「截图翻译…」），屏幕定住变暗
+2. 拖一个框把文字圈进去，松手就开始识别
+3. 认出文字后走普通翻译：浮窗一样显示原文 + 译文，照样能朗读、复制、钉住、进历史
+
+用的是什么：**Windows 自带的 OCR**（`Windows.Media.Ocr`），不联网、不额外装 Tesseract。中英混排会自动分辨。
+
+框的时候记住两点：把字框**完整**（字被切一半会认错），以及尽量少带背景图/图标——OCR 只对整齐的文字靠谱。
+框太小（小于 8 像素）或按 Esc / 右键，等于取消。
+
+没装 OCR 语言包时会提示去哪儿装：设置 → 时间和语言 → 语言 → 中文(或英文) → 语言功能 →「光学字符识别」。
+装完重启 Glint 就生效；不装也不影响别的功能。
 
 ---
 
@@ -272,6 +292,8 @@ settings.py     设置窗口：五选项卡（常规 / 快捷键 / 引擎 / 外�
 speech.py       朗读：Windows SAPI，常驻线程 + 队列，音色/语速/音量
 history.py      历史与收藏：jsonl 读写、裁剪、搜索、时间格式化
 history_window.py 历史窗口：列表、搜索框、双击重开浮窗、打星
+snip.py         框选截图：全屏冻屏遮罩、拖框裁剪
+ocr.py          文字识别：调 Windows 自带 OCR，整理输出（去汉字间空格）
 paths.py        路径常量：程序目录、配置、状态目录（日志/缓存/历史）
 startup.py      开机自启：HKCU Run 键读写、路径自愈
 codegen.py      搜索：抓百度结果页（必应 RSS 兜底），抽标题 + 摘要
@@ -313,6 +335,7 @@ python -m pytest            # 只跑测试，约 2 秒
 | `tests/test_versionfile.py` | 版本号补齐/截断到四段、各字符串字段齐全、生成的是合法 Python 文本、中文语言表 |
 | `tests/test_speech.py` | 朗读文案压空白与截断、音色按语言挑（挑不到返回 -1）、语速/音量夹取、配置开关缺省值、Speaker 队列行为（连点只读后一句、停止、退出） |
 | `tests/test_changelog.py` | 每个登记了气泡文案的版本在 `CHANGELOG.md` 里都有标题、当前版本已排上、亮点长度不超气泡、未知版本返回空 |
+| `tests/test_ocr.py` | 识别结果整理（汉字间空格、中文标点、英文词间距、换行与空行）、引擎语言挑法、没有语言包时返回空串而不抛 |
 
 加新功能时顺手补一条：这几个函数都是"改了不报错、但行为会悄悄变"的类型。
 

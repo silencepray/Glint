@@ -60,6 +60,7 @@ from paths import (
 )
 import history as hist
 import changelog
+import ocr
 import speech
 from translator import (
     Result,
@@ -119,6 +120,7 @@ DEFAULT_CONFIG: dict = {
         "reload": "<ctrl>+<alt>+r",
         "quit": "<ctrl>+<alt>+q",
         "search": "<ctrl>+/",
+        "ocr": "<ctrl>+<alt>+o",
     },
     "capture": {
         "prefer_uia": True,
@@ -362,6 +364,7 @@ class App:
         self.history_win = None
         self.tray = None
         self._updated_from = ""   # 非空表示这次启动是升级后第一次
+        self._sniping = False     # 正在框选截图（此时忽略鼠标拖选）
 
         self.root = tk.Tk()
         self.root.withdraw()
@@ -463,6 +466,8 @@ class App:
                 mapping[combo] = self._hot_settings
             elif key == "search":
                 mapping[combo] = functools.partial(self._hot_action, key)
+            elif key == "ocr":
+                mapping[combo] = self._hot_ocr
             else:
                 mapping[combo] = functools.partial(self._hot_translate, key)
         return mapping
@@ -480,6 +485,10 @@ class App:
             from pynput.mouse import Button
 
             if button != Button.left:
+                return
+            # 框选截图期间的所有点击都属于那层遮罩：不然松手的一瞬间
+            # 会被当成"拖选了一行字"，屏幕上又冒出一个正常的取词浮窗
+            if self._sniping:
                 return
             x, y = int(x), int(y)
             now = time.monotonic()
@@ -558,6 +567,10 @@ class App:
         except Exception:
             logging.exception("hotkey action")
 
+    def _hot_ocr(self) -> None:
+        """截图翻译：真正干活要在主线程（Tk 要建覆盖窗），这里只递个事件。"""
+        self.events.put({"kind": "ocr"})
+
     def _hot_reload(self) -> None:
         self.events.put({"kind": "reload"})
 
@@ -603,6 +616,8 @@ class App:
             self._on_compare(ev)
         elif kind == "retry":
             self._retry_last()
+        elif kind == "ocr":
+            self._start_ocr()
         elif kind == "error":
             self._on_error(ev)
         elif kind == "speech_ready":
@@ -714,46 +729,126 @@ class App:
             self.events.put({
                 "kind": "grabbed", "rid": rid, "text": text, "method": grab.method,
             })
-
-            try:
-                used_fallback = False
-                if action == "search":
-                    import codegen
-
-                    result = codegen.search(text, self.cfg)
-                else:
-                    # 主引擎挂了就换配好的第二个顶上：免费公共接口最容易限流，
-                    # 用户不该为了这个再点一次"重试"
-                    result, used_fallback = translate_with_fallback(
-                        self.engine, self.compare_engine, text, target,
-                    )
-                self.events.put({
-                    "kind": "done", "rid": rid, "result": result,
-                    "fallback": used_fallback,
-                })
-            except Exception as e:
-                from translator import TranslationError
-
-                if isinstance(e, TranslationError):
-                    msg = str(e)
-                else:
-                    logging.exception("action=%s", action)
-                    msg = f"处理异常：{e}"
-                self.events.put({"kind": "error", "rid": rid, "msg": msg})
-                return
-
-            # 对照引擎：串行再翻一遍（并发打同一家接口最容易撞限流）。
-            # 主译文已经先发出去了，用户不用等第二个。
-            # 兜底那次本身就是对照引擎给的，再"对照"一遍没有意义。
-            if action != "search" and self.compare_engine is not None and not used_fallback:
-                try:
-                    second = self.compare_engine.translate(text, target)
-                    self.events.put({"kind": "compare", "rid": rid, "result": second})
-                except Exception as e:
-                    logging.info("对照引擎失败（不影响主译文）：%s", e)
+            self._translate_text(rid, text, target, action)
         except Exception as e:
             logging.exception("grab")
             self.events.put({"kind": "empty", "rid": rid, "err": str(e), "proc": proc})
+
+    def _translate_text(self, rid: int, text: str, target: str, action: str) -> None:
+        """worker 线程：拿到文字之后的那半段（翻译 / 搜索 + 对照）。
+
+        取词和截图 OCR 都汇到这里，省得两条路的兜底、对照、错误文案各写一遍。
+        """
+        try:
+            used_fallback = False
+            if action == "search":
+                import codegen
+
+                result = codegen.search(text, self.cfg)
+            else:
+                # 主引擎挂了就换配好的第二个顶上：免费公共接口最容易限流，
+                # 用户不该为了这个再点一次"重试"
+                result, used_fallback = translate_with_fallback(
+                    self.engine, self.compare_engine, text, target,
+                )
+            self.events.put({
+                "kind": "done", "rid": rid, "result": result,
+                "fallback": used_fallback,
+            })
+        except Exception as e:
+            from translator import TranslationError
+
+            if isinstance(e, TranslationError):
+                msg = str(e)
+            else:
+                logging.exception("action=%s", action)
+                msg = f"处理异常：{e}"
+            self.events.put({"kind": "error", "rid": rid, "msg": msg})
+            return
+
+        # 对照引擎：串行再翻一遍（并发打同一家接口最容易撞限流）。
+        # 主译文已经先发出去了，用户不用等第二个。
+        # 兜底那次本身就是对照引擎给的，再"对照"一遍没有意义。
+        if action != "search" and self.compare_engine is not None and not used_fallback:
+            try:
+                second = self.compare_engine.translate(text, target)
+                self.events.put({"kind": "compare", "rid": rid, "result": second})
+            except Exception as e:
+                logging.info("对照引擎失败（不影响主译文）：%s", e)
+
+    # ------------------------------------------------------------ 截图 OCR
+
+    def _start_ocr(self) -> None:
+        """截图翻译：框选一块屏幕区域 → OCR → 走和取词一样的翻译管线。"""
+        if self.paused:
+            return
+        target = self.cfg.get("target_lang", "zh-CN")
+
+        if not ocr.available():
+            logging.warning("截图翻译不可用：没有 OCR 语言包")
+            from popup import virtual_screen
+
+            x0, y0, x1, y1 = virtual_screen()
+            self.popup.show(
+                "", target, ((x0 + x1) // 2, (y0 + y1) // 2), error=ocr.MISSING_HINT,
+            )
+            return
+
+        # 框选必须在这一刻做完：晚一步用户已经切走窗口，截到的东西就不对了
+        try:
+            import snip
+
+            self._sniping = True
+            try:
+                shot = snip.select_region(self.root)
+            finally:
+                self._sniping = False
+        except Exception as e:
+            logging.exception("框选失败")
+            self.popup.show("", target, self._screen_center(), error=f"截图失败：{e}")
+            return
+        if shot is None:
+            logging.info("截图翻译：已取消")
+            return
+
+        rid = self._next_id()
+        self._pending[rid] = {
+            "anchor": shot.center(), "target": target, "instant": True,
+            "action": "translate", "source": "ocr",
+        }
+        # 截图没法"重试"（画面早变了），所以不留 _last_req：
+        # 出错时浮窗不显示重试按钮，让用户重新按一次热键。
+        self._last_req = None
+        logging.info("截图翻译：框选 %sx%s", shot.width, shot.height)
+        self.popup.show("", target, shot.center(), loading=True, rid=rid)
+        self.executor.submit(self._ocr_and_translate, rid, shot.image, target)
+
+    def _screen_center(self) -> tuple[int, int]:
+        try:
+            from popup import virtual_screen
+
+            x0, y0, x1, y1 = virtual_screen()
+            return ((x0 + x1) // 2, (y0 + y1) // 2)
+        except Exception:
+            return (400, 300)
+
+    def _ocr_and_translate(self, rid: int, image, target: str) -> None:
+        """worker 线程：识别 → 回填原文 → 翻译。"""
+        try:
+            started = time.monotonic()
+            text = ocr.read_text(image, ocr.preferred_language())
+            logging.info("OCR 完成 %sms %s字", int((time.monotonic() - started) * 1000), len(text))
+        except Exception as e:
+            logging.exception("OCR 失败")
+            self.events.put({"kind": "empty", "rid": rid, "err": f"截图识别失败：{e}"})
+            return
+
+        if not text:
+            self.events.put({"kind": "empty", "rid": rid})
+            return
+
+        self.events.put({"kind": "grabbed", "rid": rid, "text": text, "method": "ocr"})
+        self._translate_text(rid, text, target, "translate")
 
     # ------------------------------------------------------------ 结果回填（主线程）
 
@@ -762,6 +857,13 @@ class App:
         pending = self._pending.pop(rid, None)
         err = (ev.get("err") or "").strip()
         logging.info("取词为空 rid=%s err=%s", rid, err or "(无)")
+
+        # 截图那条路是先弹加载态再识别，空了不能"一藏了之"——
+        # 用户刚框完一块区域，屏幕上什么都没发生，只会以为程序卡了
+        if pending is not None and pending.get("source") == "ocr":
+            msg = err or "框选的区域里没认出文字：把文字框完整些、少带背景，再试一次"
+            self.popup.show("", pending["target"], pending["anchor"], error=msg, rid=rid)
+            return
 
         # 只有当前面的请求确实是"我们这次"才隐藏，别误关别人的窗
         if self.popup.request_id == rid and self.popup.visible:
@@ -1114,6 +1216,7 @@ class App:
                 lambda *a: self.events.put({"kind": "toggle_pause"}),
             ),
             pystray.MenuItem("打开配置目录", lambda *a: self._open_config_dir()),
+            pystray.MenuItem("截图翻译…", lambda *a: self.events.put({"kind": "ocr"})),
             pystray.MenuItem("翻译历史…", lambda *a: self.events.put({"kind": "history"})),
             pystray.MenuItem("打开日志目录", lambda *a: self._open_log_dir()),
             pystray.MenuItem("关于 Glint…", lambda *a: self._about()),
@@ -1471,6 +1574,28 @@ def run_selftest() -> int:
             rec("speech            : 没找到系统音色（朗读会不可用）")
     except Exception as e:
         rec(f"speech            : FAIL {e}")
+
+    rec("")
+    try:
+        # OCR 依赖系统语言包：没有包时程序照跑，只是"截图翻译"会提示装语言包
+        tags = ocr.languages()
+        if tags:
+            rec(f"ocr               : {len(tags)} 种语言 · {tags[0]}"
+                f"（默认用 {ocr.preferred_language()}）")
+            try:
+                from PIL import Image, ImageDraw, ImageFont
+
+                probe = Image.new("RGB", (420, 70), "white")
+                ImageDraw.Draw(probe).text((8, 8), "Glint OCR 1.4.0", fill="black",
+                                           font=ImageFont.load_default(28))
+                got = ocr.read_text(probe, ocr.preferred_language())
+                rec(f"ocr 实测          : {got!r}")
+            except Exception as e:
+                rec(f"ocr 实测          : FAIL {e}")
+        else:
+            rec("ocr               : 没有语言包（截图翻译会提示安装，其余功能不受影响）")
+    except Exception as e:
+        rec(f"ocr               : FAIL {e}")
 
     text = "\n".join(lines)
     out = os.path.join(BASE_DIR, "selftest.log")

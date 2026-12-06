@@ -201,6 +201,7 @@ settings.py     设置窗口：三选项卡
 startup.py      开机自启：HKCU Run 键读写、路径自愈
 codegen.py      搜索：抓百度结果页（必应 RSS 兜底），抽标题 + 摘要
 theme.py        色板、混色、跟随系统深浅色
+version.py      版本号（唯一来源）
 config.json     配置（首次运行自动生成）
 make_icon.py    生成 assets/app.ico
 build.ps1       一键打包
@@ -228,6 +229,21 @@ build.ps1       一键打包
 ---
 
 ## 九、常见问题
+
+**怎么知道装的是哪一版**
+三个地方都能看，内容一致（版本号只在 `version.py` 里写一次）：
+- 托盘右键 → 「关于 Glint…」：版本、程序目录、配置路径、日志路径、运行方式
+- 命令行 `Glint.exe --version`（源码版 `python run.py --version`）
+- `translator.log` 的第一行：`Glint 1.3.0 启动 · 打包 exe · Python 3.14.4 · ...`
+
+升级后第一次启动，日志里会多一条 `版本变化：1.2.0 → 1.3.0`。
+
+**程序"点了没反应"，或者某个按钮突然失灵**
+看 `%LOCALAPPDATA%\Glint\crash.log`。打包成无控制台版本后，Python 的异常默认打不出来，
+现在主线程和界面回调的未捕获异常都会连同版本、时间、调用栈写进这个文件，
+同时弹一个托盘气泡「Glint 出错了」。
+日志目录可以从托盘右键 → 「打开日志目录」直接打开。
+`crash.log` 超过 256 KB 会自动把旧内容挪成 `crash.log.1`，只留一份，不会无限涨。
 
 **按了热键没反应**
 先看 `translator.log` 里有没有 `触发翻译 ... instant=True`。

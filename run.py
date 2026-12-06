@@ -45,10 +45,12 @@ import sys
 import threading
 import time
 import tkinter as tk
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
 from translator import Result, build_engine, detect_lang
+from version import APP_NAME, __version__
 
 # 打包成 exe 后 __file__ 指向临时解压目录，配置和日志必须放在 exe 旁边
 if getattr(sys, "frozen", False):
@@ -72,7 +74,9 @@ LOG_PATH = os.path.join(STATE_DIR, "translator.log")
 CRASH_PATH = os.path.join(STATE_DIR, "crash.log")
 
 # comtypes 缓存：onefile 每次启动的 _MEIPASS 目录都是新的，
-# 不固定的话每次都要重建 gen 目录、现生成一遍 py，冷启动慢 0.3~1 秒
+# 不固定的话每次都新建一个临时缓存目录（还会重新生成 py）。
+# 实测随包已经带了生成好的模块，所以省下的是每次启动的建目录动作
+# 和"往临时目录写文件"这个杀软误报的常见诱因，不是秒级收益。
 COMTYPES_CACHE = os.path.join(STATE_DIR, "comtypes_cache")
 
 
@@ -102,7 +106,10 @@ def setup_comtypes_cache() -> None:
         # 缓存目录不可用不该影响启动，退回 comtypes 自己的默认行为
         pass
 
+
 DEFAULT_CONFIG: dict = {
+    # 上次运行时的版本号，用来判断是不是刚升级过（用户报问题时也能看出装的哪版）
+    "last_version": "",
     "target_lang": "zh-CN",
     "trigger": {
         "on_drag_select": True,
@@ -217,6 +224,84 @@ def ensure_config() -> None:
         logging.warning("生成默认配置失败：%s", e)
 
 
+def save_config(cfg: dict) -> None:
+    """整份写回配置。只在程序自己需要落盘时用（如记录 last_version）。"""
+    try:
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        logging.warning("写配置失败：%s", e)
+
+
+def sync_last_version(cfg: dict) -> None:
+    """把当前版本记进 config，下次启动就能知道用户是从哪版升上来的。"""
+    last = str(cfg.get("last_version") or "").strip()
+    if last == __version__:
+        return
+    if last:
+        logging.info("版本变化：%s → %s", last, __version__)
+    else:
+        logging.info("首次运行，记录版本 %s", __version__)
+    cfg["last_version"] = __version__
+    save_config(cfg)
+
+
+# --------------------------------------------------------------------------
+# 崩溃兜底
+# --------------------------------------------------------------------------
+
+_APP: "Optional[App]" = None   # 崩溃时还要靠它拿到托盘图标弹气泡
+
+
+def _notify_crash() -> None:
+    icon = getattr(_APP, "tray", None) if _APP is not None else None
+    if icon is None:
+        return
+    try:
+        icon.notify(f"详情已写入 {CRASH_PATH}\n托盘菜单「打开日志目录」可查看",
+                    title=f"{APP_NAME} 出错了")
+    except Exception:
+        pass
+
+
+def report_crash(exc_type, exc, tb, where: str) -> None:
+    """把未捕获的异常写进 crash.log，并尽量让用户知道出事了。
+
+    打包成 --windowed 之后 sys.stderr 是 None：默认 excepthook 打不出任何东西，
+    tkinter 回调里的异常更是被 report_callback_exception 的默认实现吞掉，
+    用户只看到「点了没反应」。两个入口都接到这里。
+    """
+    try:
+        detail = "".join(traceback.format_exception(exc_type, exc, tb))
+    except Exception:
+        detail = f"{getattr(exc_type, '__name__', exc_type)}: {exc}"
+
+    head = (
+        f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} · "
+        f"{APP_NAME} {__version__} · {where} =====\n"
+    )
+    try:
+        # 只留上一份，免得崩溃循环把 crash.log 写成无限大
+        if os.path.exists(CRASH_PATH) and os.path.getsize(CRASH_PATH) > 256 * 1024:
+            os.replace(CRASH_PATH, CRASH_PATH + ".1")
+        with open(CRASH_PATH, "a", encoding="utf-8") as f:
+            f.write(head + detail)
+    except Exception:
+        pass
+
+    logging.error("未捕获异常（%s）：\n%s", where, detail.rstrip())
+    _notify_crash()
+
+
+def install_crash_hooks() -> None:
+    """主线程兜底。界面回调另由 report_callback_exception 接，见 App.run()。"""
+
+    def _hook(exc_type, exc, tb) -> None:
+        report_crash(exc_type, exc, tb, "主线程")
+
+    sys.excepthook = _hook
+
+
 def load_config() -> dict:
     cfg = DEFAULT_CONFIG
     if os.path.exists(CONFIG_PATH):
@@ -277,6 +362,10 @@ class App:
         self._hotkey_obj = None
         self._running = True
         self._polling = False
+
+        # 崩溃兜底要拿托盘图标弹气泡；单实例保证只有一个 App
+        global _APP
+        _APP = self
 
     # ------------------------------------------------------------ 监听层
 
@@ -771,6 +860,8 @@ class App:
                 lambda *a: self.events.put({"kind": "toggle_pause"}),
             ),
             pystray.MenuItem("打开配置目录", lambda *a: self._open_config_dir()),
+            pystray.MenuItem("打开日志目录", lambda *a: self._open_log_dir()),
+            pystray.MenuItem("关于 Glint…", lambda *a: self._about()),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("退出", lambda *a: self.events.put({"kind": "quit"}))
         )
@@ -787,6 +878,30 @@ class App:
             os.startfile(BASE_DIR)
         except Exception:
             pass
+
+    def _open_log_dir(self) -> None:
+        try:
+            os.startfile(STATE_DIR)
+        except Exception:
+            pass
+
+    def _about(self) -> None:
+        """版本信息一次性交代清楚：用户报问题时这三行就够了。"""
+        from tkinter import messagebox
+
+        cfg_path = CONFIG_PATH
+        lines = [
+            f"{APP_NAME} {__version__}",
+            "",
+            f"程序目录：{BASE_DIR}",
+            f"配置：{cfg_path}",
+            f"日志：{LOG_PATH}",
+            f"运行方式：{'打包 exe' if getattr(sys, 'frozen', False) else '源码'}（Python {sys.version.split()[0]}）",
+        ]
+        try:
+            messagebox.showinfo(f"关于 {APP_NAME}", "\n".join(lines), parent=self.root)
+        except Exception:
+            logging.exception("显示关于窗口失败")
 
     # ------------------------------------------------------------ 维护
 
@@ -878,9 +993,15 @@ class App:
         if self._running:
             self.root.after(30, self._poll)
 
+    def _on_tk_crash(self, exc_type, exc, tb) -> None:
+        # 签名由 tkinter 决定，不能省参数；这里不做任何恢复，写完日志继续跑
+        report_crash(exc_type, exc, tb, "界面回调")
+
     def run(self, open_settings_first: bool = False) -> None:
         self.start_listeners()
         self.start_tray()
+        # tkinter 回调里抛的异常默认只往 stderr 打（打包后是 None，等于吞掉）
+        self.root.report_callback_exception = self._on_tk_crash
         self.root.after(30, self._poll)
         if open_settings_first:
             self.root.after(250, self._open_settings)
@@ -920,6 +1041,15 @@ def setup_logging() -> None:
         format="%(asctime)s %(levelname)s %(message)s",
         handlers=handlers or [logging.NullHandler()],
     )
+    # 日志首行固定记版本和运行方式：用户发来的日志一眼能看出装的是哪版、跑的哪种形态
+    logging.info(
+        "%s %s 启动 · %s · Python %s · %s",
+        APP_NAME,
+        __version__,
+        "打包 exe" if getattr(sys, "frozen", False) else "源码运行",
+        sys.version.split()[0],
+        BASE_DIR,
+    )
 
 
 def run_selftest() -> int:
@@ -935,9 +1065,11 @@ def run_selftest() -> int:
     def rec(msg: str) -> None:
         lines.append(msg)
 
+    rec(f"glint    : {APP_NAME} {__version__}")
     rec(f"python   : {sys.version.split()[0]}")
     rec(f"frozen   : {getattr(sys, 'frozen', False)}")
     rec(f"base_dir : {BASE_DIR}")
+    rec(f"state_dir: {STATE_DIR}")
     rec(f"config   : {'存在' if os.path.exists(CONFIG_PATH) else '缺失'}")
     rec("")
 
@@ -1032,6 +1164,22 @@ def main() -> int:
     # 先配日志，再碰 comtypes：它初始化时会打印缓存目录，日志早点就位才看得见
     setup_logging()
     setup_comtypes_cache()
+    install_crash_hooks()
+
+    if "--version" in sys.argv or "-V" in sys.argv:
+        print(f"{APP_NAME} {__version__}")
+        # 打包成无控制台 exe 时 stdout 没人看，弹个框才看得见
+        if getattr(sys, "frozen", False):
+            try:
+                from tkinter import messagebox
+
+                root = tk.Tk()
+                root.withdraw()
+                messagebox.showinfo(f"关于 {APP_NAME}", f"{APP_NAME} {__version__}")
+                root.destroy()
+            except Exception:
+                pass
+        return 0
 
     if "--selftest" in sys.argv:
         return run_selftest()
@@ -1072,8 +1220,9 @@ def main() -> int:
         return 1
 
     cfg = app.cfg
+    sync_last_version(cfg)
     if not getattr(sys, "frozen", False):
-        print("Glint 已启动（托盘运行，按 Ctrl+Alt+Q 退出）")
+        print(f"{APP_NAME} {__version__} 已启动（托盘运行，按 Ctrl+Alt+Q 退出）")
         print(f"  默认目标语言：{cfg.get('target_lang')}")
         for k, v in (cfg.get("hotkeys") or {}).items():
             if not k.startswith("_"):

@@ -15,7 +15,7 @@ APP_NAME = "Glint"
 # 想改对外叫法只改这一行，别去动 APP_NAME。
 APP_TITLE = "Glint · 划词翻译"
 
-__version__ = "1.4.1"
+__version__ = "1.5.0"
 
 # 方便按数字比较（升级提示、日志判断都能用），别用它拼显示字符串
 VERSION_TUPLE = tuple(int(p) for p in __version__.split("."))

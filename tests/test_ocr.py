@@ -72,3 +72,35 @@ def test_available_跟着语言列表走(monkeypatch):
 def test_缺语言包时的提示写清了去哪儿装():
     # 用户看到 "unsupported" 只会来问，写清路径才有用
     assert "语" in ocr.MISSING_HINT and "OCR" in ocr.MISSING_HINT
+
+def test_summary_lists_installed_packs(monkeypatch):
+    monkeypatch.setattr(ocr, "languages", lambda: ["zh-Hans-CN", "en-US"])
+    text = ocr.summary()
+    assert "已装 2 种" in text
+    assert "简体中文（zh-Hans-CN）" in text
+    assert "英语（en-US）" in text
+
+
+def test_summary_when_nothing_installed(monkeypatch):
+    monkeypatch.setattr(ocr, "languages", lambda: [])
+    assert "未安装" in ocr.summary()
+
+
+def test_summary_keeps_unknown_tags(monkeypatch):
+    monkeypatch.setattr(ocr, "languages", lambda: ["pt-BR"])
+    assert "pt-BR" in ocr.summary()
+
+
+def test_open_language_settings_returns_false_on_failure(monkeypatch):
+    import os
+
+    def boom(*a, **k):
+        raise OSError("no handler")
+
+    monkeypatch.setattr(os, "startfile", boom, raising=False)
+    assert ocr.open_language_settings() is False
+
+
+def test_missing_hint_mentions_one_click():
+    # 提示里要写明"点这条提示能直达"，否则用户还是得自己翻设置
+    assert "点这条提示" in ocr.MISSING_HINT

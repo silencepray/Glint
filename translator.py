@@ -5,10 +5,16 @@
 把"翻译"抽象成一个可插拔接口：任何引擎只要实现
 `translate(text, target_lang) -> Result` 就能接入。
 
-内置三个引擎：
+内置引擎：
     mymemory  —— 免密钥、开箱即用（默认），适合验证整条链路
     openai    —— 任何 OpenAI 兼容接口（豆包 / DeepSeek / Kimi / 本地 Ollama），质量最好
     baidu     —— 百度翻译开放平台，国内稳定
+    deepl     —— DeepL，欧美语言互译质量最好，国内要配代理
+    youdao    —— 有道智云，中文语境顺，词库强
+    caiyun    —— 彩云小译，中英日之间最自然
+
+多套密钥：baidu / deepl / youdao 都支持一次配多组凭证，撞到额度或限流
+就自动换下一组重试一次——公共免费额度的场景里，这比让用户手动重试有用。
 
 设计要点：
 1. 语言检测放在本地做（启发式），不发额外请求，也避免多一次网络延迟。
@@ -73,10 +79,13 @@ def clean_output(text: str) -> str:
 from langs import (
     LANGUAGES,
     baidu_code,
+    caiyun_trans_type,
+    deepl_code,
     detect_lang,
     lang_name,
     lang_name_en,
     mymemory_code,
+    youdao_code,
 )
 
 
@@ -180,6 +189,92 @@ def _http_json(
         return json.loads(body)
     except json.JSONDecodeError:
         raise TranslationError(f"接口返回非 JSON：{body[:120]}") from None
+
+
+def _http_form(
+    url: str,
+    *,
+    fields: dict,
+    headers: Optional[dict] = None,
+    timeout: float = 12.0,
+    proxy: Optional[str] = None,
+) -> dict:
+    """表单提交（DeepL / 有道都是 application/x-www-form-urlencoded）。"""
+    data = urllib.parse.urlencode(fields).encode("utf-8")
+    hdrs = {
+        "User-Agent": UA,
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Accept": "application/json",
+    }
+    if headers:
+        hdrs.update(headers)
+
+    req = urllib.request.Request(url, data=data, headers=hdrs, method="POST")
+    try:
+        with _opener(proxy).open(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", "replace")[:200] if e.fp else ""
+        raise TranslationError(f"接口返回 HTTP {e.code}{('：' + detail) if detail else ''}") from None
+    except urllib.error.URLError as e:
+        raise TranslationError(f"网络不可达（{e.reason}）") from None
+    except TimeoutError:
+        raise TranslationError("请求超时") from None
+
+    try:
+        return json.loads(body)
+    except json.JSONDecodeError:
+        raise TranslationError(f"接口返回非 JSON：{body[:120]}") from None
+
+
+# 这些字样出现时按"这组密钥的额度没了"处理，换下一组再试
+_QUOTA_HINTS = (
+    "quota", "limit", "rate", "too many", "额度", "余额", "超出", "超过",
+    "character_limit", "54003", "54004", "411", "412",
+)
+
+
+def _looks_like_quota(msg: str) -> bool:
+    low = (msg or "").casefold()
+    return any(h.casefold() in low for h in _QUOTA_HINTS)
+
+
+class _Rotator:
+    """一组凭证里按顺序轮换。
+
+    只有一个候选时 rotate() 返回 False，调用方就不会白试第二遍。
+    """
+
+    def __init__(self, items: list[dict]):
+        self.items = [i for i in items if i]
+        self.index = 0
+
+    def __bool__(self) -> bool:
+        return bool(self.items)
+
+    def current(self) -> dict:
+        return self.items[self.index % len(self.items)] if self.items else {}
+
+    def rotate(self) -> bool:
+        if len(self.items) < 2:
+            return False
+        self.index = (self.index + 1) % len(self.items)
+        return True
+
+
+def _with_rotation(rotator: _Rotator, one_call):
+    """拿当前凭证调一次；撞额度就换下一组，最多把整组试完。"""
+    attempts = max(1, len(rotator.items) if rotator else 1)
+    last: Optional[TranslationError] = None
+    for _ in range(attempts):
+        try:
+            return one_call(rotator.current() if rotator else {})
+        except TranslationError as e:
+            last = e
+            if not _looks_like_quota(str(e)) or not rotator or not rotator.rotate():
+                raise
+            logging.warning("引擎额度用尽，换下一组密钥重试：%s", e)
+    raise last or TranslationError("没有可用的密钥")
 
 
 # --------------------------------------------------------------------------
@@ -344,16 +439,26 @@ class BaiduEngine(BaseEngine):
     ENDPOINT = "https://fanyi-api.baidu.com/api/trans/vip/translate"
     CHUNK = 1800
 
-    def __init__(self, appid: str, secret: str, proxy: Optional[str] = None):
-        if not appid or not secret:
+    def __init__(self, appid: str, secret: str, proxy: Optional[str] = None,
+                 credentials: Optional[list[dict]] = None):
+        creds = list(credentials or [])
+        if appid and secret:
+            creds.insert(0, {"appid": appid, "secret": secret})
+        # 配置里可能重复写第一组，去重后只留有效项
+        seen, uniq = set(), []
+        for c in creds:
+            pair = (c.get("appid", ""), c.get("secret", ""))
+            if pair[0] and pair[1] and pair not in seen:
+                seen.add(pair)
+                uniq.append(c)
+        if not uniq:
             raise TranslationError("baidu 引擎缺少 appid / secret")
-        self.appid = appid
-        self.secret = secret
+        self.keys = _Rotator(uniq)
         self.proxy = proxy
 
-    def _one(self, text: str, target: str, source: str) -> str:
+    def _one(self, cred: dict, text: str, target: str, source: str) -> str:
         salt = str(int(time.time() * 1000))
-        raw = self.appid + text + salt + self.secret
+        raw = cred["appid"] + text + salt + cred["secret"]
         sign = hashlib.md5(raw.encode("utf-8")).hexdigest()
 
         data = _http_json(
@@ -362,7 +467,7 @@ class BaiduEngine(BaseEngine):
                 "q": text,
                 "from": "auto" if source in ("auto", "", None) else baidu_code(source),
                 "to": baidu_code(target),
-                "appid": self.appid,
+                "appid": cred["appid"],
                 "salt": salt,
                 "sign": sign,
             },
@@ -385,8 +490,208 @@ class BaiduEngine(BaseEngine):
         if source_lang == target_lang:
             return Result(text=text, target_lang=target_lang, source_lang=source_lang,
                           engine=self.name, elapsed_ms=0, skipped=True)
-        parts = [self._one(c, target_lang, source_lang) for c in chunk_text(text, self.CHUNK)]
+        chunks = chunk_text(text, self.CHUNK)
+        parts = [
+            _with_rotation(self.keys, lambda c, ch=ch: self._one(c, ch, target_lang, source_lang))
+            for ch in chunks
+        ]
         return self._finish("\n".join(parts), target_lang, source_lang, t0)
+
+
+class DeepLEngine(BaseEngine):
+    """DeepL。免费版 key 以 :fx 结尾，接口域名也不同，这里按 key 自动挑。"""
+
+    name = "deepl"
+    FREE_ENDPOINT = "https://api-free.deepl.com/v2/translate"
+    PAID_ENDPOINT = "https://api.deepl.com/v2/translate"
+    CHUNK = 4000
+
+    def __init__(self, keys: list[str], proxy: Optional[str] = None,
+                 endpoint: str = ""):
+        clean = [k.strip() for k in keys if k and k.strip()]
+        if not clean:
+            raise TranslationError("deepl 引擎缺少 api key")
+        self.keys = _Rotator([{"key": k} for k in clean])
+        self.proxy = proxy
+        self.endpoint = endpoint.strip()
+
+    def endpoint_for(self, key: str) -> str:
+        if self.endpoint:
+            return self.endpoint
+        return self.FREE_ENDPOINT if key.endswith(":fx") else self.PAID_ENDPOINT
+
+    def _one(self, cred: dict, text: str, target: str, source: str) -> str:
+        key = cred["key"]
+        fields = {"text": text, "target_lang": deepl_code(target) or target.upper()}
+        src = deepl_code(source)
+        if src:
+            fields["source_lang"] = src
+        data = _http_form(
+            self.endpoint_for(key),
+            fields=fields,
+            headers={"Authorization": f"DeepL-Auth-Key {key}"},
+            timeout=20,
+            proxy=self.proxy,
+        )
+        rows = data.get("translations") or []
+        if not rows:
+            # DeepL 超额/欠费时回的是 {"message": "..."}，把它带出来，
+            # 上层才能认出这是额度问题并换下一组 key
+            msg = data.get("message") or data.get("detail") or "未返回译文"
+            raise TranslationError(f"DeepL：{msg}")
+        return "".join(r.get("text", "") for r in rows)
+
+    def translate(self, text: str, target_lang: str, source_lang: str = "auto") -> Result:
+        t0 = time.monotonic()
+        if source_lang == "auto":
+            source_lang = detect_lang(text)
+        if source_lang == target_lang:
+            return Result(text=text, target_lang=target_lang, source_lang=source_lang,
+                          engine=self.name, elapsed_ms=0, skipped=True)
+        chunks = chunk_text(text, self.CHUNK)
+        parts = [
+            _with_rotation(self.keys, lambda c, ch=ch: self._one(c, ch, target_lang, source_lang))
+            for ch in chunks
+        ]
+        return self._finish("".join(parts), target_lang, source_lang, t0)
+
+
+def youdao_sign(app_key: str, query: str, salt: str, curtime: str, app_secret: str) -> str:
+    """有道智云 v3 签名：sha256(appKey + truncate(q) + salt + curtime + appSecret)。
+
+    truncate 规则：长度 ≤20 取原文，否则取前 10 + 长度 + 后 10。
+    """
+    n = len(query)
+    short = query if n <= 20 else query[:10] + str(n) + query[-10:]
+    return hashlib.sha256((app_key + short + salt + curtime + app_secret).encode("utf-8")).hexdigest()
+
+
+class YoudaoEngine(BaseEngine):
+    """有道智云文本翻译（v3 签名）。"""
+
+    name = "youdao"
+    ENDPOINT = "https://openapi.youdao.com/api"
+    CHUNK = 1800
+
+    def __init__(self, app_key: str = "", app_secret: str = "",
+                 credentials: Optional[list[dict]] = None,
+                 proxy: Optional[str] = None):
+        creds = list(credentials or [])
+        if app_key and app_secret:
+            creds.insert(0, {"app_key": app_key, "app_secret": app_secret})
+        seen, uniq = set(), []
+        for c in creds:
+            pair = (c.get("app_key", ""), c.get("app_secret", ""))
+            if pair[0] and pair[1] and pair not in seen:
+                seen.add(pair)
+                uniq.append(c)
+        if not uniq:
+            raise TranslationError("youdao 引擎缺少 app_key / app_secret")
+        self.keys = _Rotator(uniq)
+        self.proxy = proxy
+
+    def _one(self, cred: dict, text: str, target: str, source: str) -> str:
+        salt = str(int(time.time() * 1000))
+        curtime = str(int(time.time()))
+        fields = {
+            "q": text,
+            "from": "auto" if source in ("auto", "", None) else youdao_code(source),
+            "to": youdao_code(target),
+            "appKey": cred["app_key"],
+            "salt": salt,
+            "sign": youdao_sign(cred["app_key"], text, salt, curtime, cred["app_secret"]),
+            "signType": "v3",
+            "curtime": curtime,
+        }
+        data = _http_form(self.ENDPOINT, fields=fields, timeout=15, proxy=self.proxy)
+
+        code = str(data.get("errorCode", "0"))
+        if code != "0":
+            raise TranslationError(f"有道接口错误 {code}：{_youdao_error(code)}")
+        rows = data.get("translation") or []
+        if not rows:
+            raise TranslationError("有道接口未返回译文")
+        return "\n".join(str(r) for r in rows)
+
+    def translate(self, text: str, target_lang: str, source_lang: str = "auto") -> Result:
+        t0 = time.monotonic()
+        if source_lang == "auto":
+            source_lang = detect_lang(text)
+        if source_lang == target_lang:
+            return Result(text=text, target_lang=target_lang, source_lang=source_lang,
+                          engine=self.name, elapsed_ms=0, skipped=True)
+        chunks = chunk_text(text, self.CHUNK)
+        parts = [
+            _with_rotation(self.keys, lambda c, ch=ch: self._one(c, ch, target_lang, source_lang))
+            for ch in chunks
+        ]
+        return self._finish("\n".join(parts), target_lang, source_lang, t0)
+
+
+_Youdao_ERRORS = {
+    "101": "缺少必填参数",
+    "102": "不支持的语言类型",
+    "103": "翻译文本过长",
+    "108": "appKey 无效（应用未上线或填错）",
+    "110": "无相关服务的有效实例",
+    "111": "开发者账号无效",
+    "112": "服务不支持该语言",
+    "201": "解密失败，请检查 appSecret",
+    "202": "签名校验失败",
+    "401": "账户余额不足",
+    "411": "访问频率受限",
+}
+
+
+def _youdao_error(code: str) -> str:
+    return _Youdao_ERRORS.get(code, "未知错误")
+
+
+class CaiyunEngine(BaseEngine):
+    """彩云小译：中/英/日之间互译最自然，其他语言组合它会直接拒绝。"""
+
+    name = "caiyun"
+    ENDPOINT = "https://api.interpreter.caiyunai.com/v1/translator"
+
+    def __init__(self, token: str, proxy: Optional[str] = None):
+        if not (token or "").strip():
+            raise TranslationError("caiyun 引擎缺少 token")
+        self.token = token.strip()
+        self.proxy = proxy
+
+    def _one(self, text: str, target: str, source: str) -> str:
+        trans_type = caiyun_trans_type(source, target)
+        if not trans_type:
+            raise TranslationError(
+                f"彩云只支持中/英/日互译，翻译成 {lang_name(target)} 请换其他引擎"
+            )
+        data = _http_json(
+            self.ENDPOINT,
+            payload={
+                "source": [text],
+                "trans_type": trans_type,
+                "request_id": f"glint-{int(time.time() * 1000)}",
+                "detect": True,
+            },
+            headers={"x-authorization": f"token {self.token}"},
+            timeout=20,
+            proxy=self.proxy,
+        )
+        rows = data.get("target") or []
+        if not rows:
+            msg = data.get("message") or "彩云未返回译文"
+            raise TranslationError(f"彩云：{msg}")
+        return "".join(str(r) for r in rows)
+
+    def translate(self, text: str, target_lang: str, source_lang: str = "auto") -> Result:
+        t0 = time.monotonic()
+        if source_lang == "auto":
+            source_lang = detect_lang(text)
+        if source_lang == target_lang:
+            return Result(text=text, target_lang=target_lang, source_lang=source_lang,
+                          engine=self.name, elapsed_ms=0, skipped=True)
+        return self._finish(self._one(text, target_lang, source_lang),
+                            target_lang, source_lang, t0)
 
 
 class CachedEngine(BaseEngine):
@@ -451,11 +756,65 @@ def build_engine(cfg: dict, name: Optional[str] = None) -> BaseEngine:
         )
     elif name == "baidu":
         sub = spec.get("baidu", {}) or {}
-        engine = BaiduEngine(sub.get("appid", ""), sub.get("secret", ""), proxy=proxy)
+        engine = BaiduEngine(
+            sub.get("appid", ""), sub.get("secret", ""), proxy=proxy,
+            credentials=sub.get("credentials") or [],
+        )
+    elif name == "deepl":
+        sub = spec.get("deepl", {}) or {}
+        keys = list(sub.get("keys") or [])
+        if sub.get("key"):
+            keys.insert(0, sub["key"])
+        engine = DeepLEngine(keys, proxy=proxy, endpoint=sub.get("endpoint", ""))
+    elif name == "youdao":
+        sub = spec.get("youdao", {}) or {}
+        engine = YoudaoEngine(
+            sub.get("app_key", ""), sub.get("app_secret", ""),
+            credentials=sub.get("credentials") or [], proxy=proxy,
+        )
+    elif name == "caiyun":
+        sub = spec.get("caiyun", {}) or {}
+        engine = CaiyunEngine(sub.get("token", ""), proxy=proxy)
     else:
         raise TranslationError(f"未知引擎：{name}")
 
     return CachedEngine(engine)
+
+
+def parse_credentials(text: str, fields: tuple[str, ...]) -> list[dict]:
+    """把设置页里"一行一套密钥"的多行文本解析成凭证列表。
+
+    每一行按逗号/制表符/空白切分，字段数不够的行直接跳过——宁可少一组密钥，
+    也不要把半行的东西当凭证发出去（发出去的后果是 401，看着像密钥错）。
+    多套密钥的用途只有一个：当前这套被限流/额度用尽时自动换下一套。
+    """
+    out: list[dict] = []
+    for raw in (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = [p.strip() for p in re.split(r"[,，\t]+|\s{2,}", line) if p.strip()]
+        if len(parts) < len(fields) and len(parts) == 1 and len(fields) > 1:
+            # 单空格分隔也认（有人习惯 "appid secret" 直接粘过来）
+            parts = [p for p in re.split(r"\s+", parts[0]) if p]
+        if len(parts) < len(fields):
+            continue
+        cred = {k: v for k, v in zip(fields, parts)}
+        if all(cred[k] for k in fields) and cred not in out:
+            out.append(cred)
+    return out
+
+
+def format_credentials(creds: list[dict], fields: tuple[str, ...]) -> str:
+    """反向：把配置里的凭证列表还原成多行文本，设置页打开时用。"""
+    lines = []
+    for cred in creds or []:
+        if not isinstance(cred, dict):
+            continue
+        values = [str(cred.get(f, "") or "") for f in fields]
+        if all(values):
+            lines.append(",".join(values))
+    return "\n".join(lines)
 
 
 def primary_engine_name(cfg: dict) -> str:

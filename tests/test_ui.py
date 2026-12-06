@@ -75,7 +75,10 @@ def test_钉住后不会自动隐藏(root, cfg):
     # 再点一次取消钉住，才应该按时收起来
     p.toggle_pin()
     assert p._pinned is False
-    _pump(root, 0.6)
+    # after() 的定时器在机器忙的时候会晚到，轮询等它，别用固定睡眠（会偶发红）
+    deadline = time.monotonic() + 3.0
+    while p.visible and time.monotonic() < deadline:
+        _pump(root, 0.05)
     assert p.visible is False
 
 

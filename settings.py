@@ -31,7 +31,9 @@ from typing import Callable, Optional
 from langs import LANGUAGES, POPULAR, lang_label, lang_name
 from popup import dpi_scale
 from theme import palette, resolve_theme
+import ocr
 import startup
+import translator
 from version import APP_TITLE
 
 FONT = "Microsoft YaHei UI"
@@ -53,8 +55,24 @@ COMPARE_TARGETS = {
     "关闭": "",
     "MyMemory": "mymemory",
     "百度翻译": "baidu",
+    "DeepL": "deepl",
+    "有道智云": "youdao",
+    "彩云小译": "caiyun",
     "大模型": "openai",
 }
+
+# 主引擎的可选项（顺序即界面顺序）
+ENGINE_OPTIONS = (
+    ("mymemory", "MyMemory（免费）"),
+    ("baidu", "百度翻译（需密钥）"),
+    ("deepl", "DeepL"),
+    ("youdao", "有道智云"),
+    ("caiyun", "彩云小译"),
+    ("openai", "大模型（OpenAI 兼容）"),
+)
+
+# 引擎名 → 中文名，提示语里用
+ENGINE_LABELS = dict(ENGINE_OPTIONS)
 
 TABS = (
     ("general", "常规"),
@@ -75,6 +93,7 @@ BASE_LANG_ROWS = (
 ACTION_ROWS = (
     ("search", "搜索选中的词", "选中后抓搜索结果，不弹浏览器"),
     ("ocr", "截图翻译", "框选屏幕区域，用系统 OCR 认字后翻译"),
+    ("window", "整窗翻译", "读当前窗口的全部文字，侧栏左右对照"),
     ("settings", "打开设置", ""),
     ("reload", "重载配置", "改完 config.json 想立即生效时用"),
     ("quit", "退出程序", ""),
@@ -397,6 +416,54 @@ class SettingsWindow:
         if not self._startup_usable:
             cb.configure(state="disabled")
 
+        # ---- 第二张卡：OCR 语言包 + 更新
+        sys_card = self._card(parent, "系统与更新")
+
+        ocr_row = tk.Frame(sys_card, bg=self.t["bg_soft"])
+        ocr_row.pack(fill="x")
+        tk.Label(
+            ocr_row, text="OCR 语言包", width=10, anchor="nw", bg=self.t["bg_soft"],
+            fg=self.t["muted"], font=self._font(8), justify="left",
+        ).pack(side="left", anchor="n")
+        ocr_box = tk.Frame(ocr_row, bg=self.t["bg_soft"])
+        ocr_box.pack(side="left", fill="x", expand=True)
+        tk.Label(
+            ocr_box, text=ocr.summary(), bg=self.t["bg_soft"], fg=self.t["fg"],
+            font=self._font(8), anchor="w", justify="left",
+            wraplength=self._px(300),
+        ).pack(fill="x")
+        tk.Button(
+            ocr_box, text="打开系统语言设置", command=self._open_ocr_settings,
+            bg=self.t["bg"], fg=self.t["fg"], font=self._font(8),
+            activebackground=self.t["bg_hover"], activeforeground=self.t["fg"],
+            relief="flat", highlightthickness=1, highlightbackground=self.t["border"],
+            padx=self._px(8), pady=self._px(2), cursor="hand2",
+        ).pack(anchor="w", pady=(self._px(3), 0))
+
+        right = self._row(sys_card, "检查更新", "启动时静默问一次 GitHub；断网不提示")
+        self.var_update_check = tk.BooleanVar(
+            value=bool((self.cfg.get("update") or {}).get("check_on_start", True))
+        )
+        self._check(right, "启动时检查", self.var_update_check).pack()
+
+        tk.Label(
+            sys_card, text="发现新版本会在托盘菜单里标出来，点那一条打开下载页。",
+            bg=self.t["bg_soft"], fg=self.t["muted"], font=self._font(8),
+            anchor="w", justify="left", wraplength=self._px(420),
+        ).pack(fill="x", pady=(self._px(4), 0))
+
+    def _open_ocr_settings(self) -> None:
+        """设置页里的那个按钮：跳系统语言设置。"""
+        if ocr.open_language_settings():
+            return
+        from tkinter import messagebox
+
+        messagebox.showinfo(
+            "没能打开设置页",
+            "请手动打开：设置 → 时间和语言 → 语言 → 中文/英文 → 语言功能",
+            parent=self.win,
+        )
+
     # ---- 快捷键
 
     def _build_hotkeys(self, parent: tk.Widget) -> None:
@@ -647,11 +714,7 @@ class SettingsWindow:
 
         right = self._row(inner, "当前引擎", "免费引擎够用；要质量就换成大模型")
         self.var_engine = tk.StringVar(value=(spec.get("name") or "mymemory").lower())
-        for value, text in (
-            ("mymemory", "MyMemory（免费）"),
-            ("baidu", "百度翻译（需密钥）"),
-            ("openai", "大模型（OpenAI 兼容）"),
-        ):
+        for value, text in ENGINE_OPTIONS:
             self._radio(right, text, self.var_engine, value).pack(anchor="e")
 
         self.detail_host = tk.Frame(inner, bg=self.t["bg_soft"])
@@ -667,6 +730,11 @@ class SettingsWindow:
             right, textvariable=self.var_compare, values=list(COMPARE_TARGETS.keys()),
             state="readonly", width=16, font=self._font(9),
         ).pack()
+
+        # 单个英文单词走词典（音标/词性/例句），而不是整句翻译
+        right = self._row(inner, "单词词典", "选中一个英文单词时显示音标、词性和例句")
+        self.var_dictionary = tk.BooleanVar(value=bool(spec.get("dictionary", True)))
+        self._check(right, "启用", self.var_dictionary).pack()
 
         test_row = tk.Frame(inner, bg=self.t["bg_soft"])
         test_row.pack(fill="x", pady=(self._px(8), 0))
@@ -693,6 +761,8 @@ class SettingsWindow:
         spec = self.cfg.get("engine", {}) or {}
         name = self.var_engine.get()
         self._detail_vars: dict[str, tuple[tk.StringVar, str]] = {}
+        # 多密钥文本框：group -> (Text, 字段顺序)
+        self._detail_creds: dict[str, tuple[tk.Text, tuple[str, ...]]] = {}
 
         def field(label: str, value: str, key: str, group: str, show: str = "") -> None:
             var = tk.StringVar(value=str(value or ""))
@@ -705,6 +775,31 @@ class SettingsWindow:
             self._entry(row, var, width=26, show=show).pack(side="left", fill="x", expand=True)
             self._detail_vars[key] = (var, group)
 
+        def creds_area(label: str, text: str, group: str, fields: tuple[str, ...],
+                       hint: str = "") -> None:
+            """一行一套密钥的文本框：主密钥被限流时自动换下一行。"""
+            row = tk.Frame(self.detail_host, bg=t["bg_soft"])
+            row.pack(fill="x", pady=self._px(1))
+            tk.Label(
+                row, text=label, width=10, anchor="nw", bg=t["bg_soft"],
+                fg=t["muted"], font=self._font(8), justify="left",
+            ).pack(side="left", anchor="n")
+            box = tk.Text(
+                row, height=3, width=26, wrap="none",
+                bg=t["bg"], fg=t["fg"], insertbackground=t["fg"],
+                font=self._font(8), relief="flat", bd=0,
+                highlightthickness=1, highlightbackground=t["border"],
+            )
+            box.insert("1.0", text)
+            box.pack(side="left", fill="x", expand=True)
+            self._detail_creds[group] = (box, fields)
+            if hint:
+                tk.Label(
+                    self.detail_host, text=hint, bg=t["bg_soft"], fg=t["muted"],
+                    font=self._font(8), anchor="w", justify="left",
+                    wraplength=self._px(330),
+                ).pack(fill="x")
+
         if name == "mymemory":
             field("联系邮箱", (spec.get("mymemory", {}) or {}).get("email", ""), "email", "mymemory")
             tk.Label(
@@ -715,6 +810,38 @@ class SettingsWindow:
             sub = spec.get("baidu", {}) or {}
             field("APP ID", sub.get("appid", ""), "appid", "baidu")
             field("密钥", sub.get("secret", ""), "secret", "baidu", show="*")
+            creds_area(
+                "备用密钥", translator.format_credentials(
+                    sub.get("credentials") or [], ("appid", "secret"),
+                ), "baidu", ("appid", "secret"),
+                "一行一套：appid,密钥。百度超额（54003）时自动换下一套。",
+            )
+        elif name == "deepl":
+            sub = spec.get("deepl", {}) or {}
+            keys = [sub.get("key", "")] + list(sub.get("keys") or [])
+            field("API Key", sub.get("key", ""), "key", "deepl", show="*")
+            field("接口地址", sub.get("endpoint", ""), "endpoint", "deepl")
+            creds_area(
+                "备用 Key", "\n".join(k for k in keys[1:] if k), "deepl", ("key",),
+                "一行一个 key。免费版 key 以 :fx 结尾，程序按 key 自动选接口域名。",
+            )
+        elif name == "youdao":
+            sub = spec.get("youdao", {}) or {}
+            field("应用 ID", sub.get("app_key", ""), "app_key", "youdao")
+            field("应用密钥", sub.get("app_secret", ""), "app_secret", "youdao", show="*")
+            creds_area(
+                "备用密钥", translator.format_credentials(
+                    sub.get("credentials") or [], ("app_key", "app_secret"),
+                ), "youdao", ("app_key", "app_secret"),
+                "一行一套：应用ID,应用密钥。有道限流（411）时自动换下一套。",
+            )
+        elif name == "caiyun":
+            sub = spec.get("caiyun", {}) or {}
+            field("Token", sub.get("token", ""), "token", "caiyun", show="*")
+            tk.Label(
+                self.detail_host, text="彩云只支持中/英/日互译，其他语种请换引擎。",
+                bg=t["bg_soft"], fg=t["muted"], font=self._font(8), anchor="w",
+            ).pack(fill="x")
         else:
             sub = spec.get("openai", {}) or {}
             field("接口地址", sub.get("base_url", ""), "base_url", "openai")
@@ -986,6 +1113,15 @@ class SettingsWindow:
         self.test_btn.configure(state="normal", text="测试连接")
         self.test_msg.configure(text=msg, fg=self.t["ok"] if ok else self.t["error"])
 
+    @staticmethod
+    def _engine_incomplete(name: str, cfg: dict) -> bool:
+        """凭据填全了吗？直接问工厂：报错就是没填全（省得两套判断走岔）。"""
+        try:
+            translator.build_engine(cfg, name=name)
+            return False
+        except Exception:
+            return True
+
     # ---------------------------------------------------------------- 收集 / 保存
 
     def _collect_into(self, cfg: dict) -> dict:
@@ -1019,6 +1155,10 @@ class SettingsWindow:
         cfg.setdefault("ui", {})["show_error_detail"] = bool(self.var_err.get())
         cfg["ui"]["autostart"] = bool(getattr(self, "var_startup", None) and self.var_startup.get())
 
+        upd = cfg.setdefault("update", {})
+        if getattr(self, "var_update_check", None) is not None:
+            upd["check_on_start"] = bool(self.var_update_check.get())
+
         sp = cfg.setdefault("speech", {})
         sp["enabled"] = bool(self.var_speech.get())
         sp["auto_read"] = bool(self.var_auto_read.get())
@@ -1030,6 +1170,23 @@ class SettingsWindow:
         spec["name"] = self.var_engine.get()
         for key, (var, group) in getattr(self, "_detail_vars", {}).items():
             spec.setdefault(group, {})[key] = var.get().strip()
+
+        # 多密钥文本框：解析成凭证列表。备用组永远只作备份，
+        # 主密钥还是上面那两个输入框里的值（用户在界面上看到的就是生效的那个）
+        for group, (box, fields) in getattr(self, "_detail_creds", {}).items():
+            text = box.get("1.0", "end-1c") if box.winfo_exists() else ""
+            creds = translator.parse_credentials(text, fields)
+            sub = spec.setdefault(group, {})
+            if group == "deepl":
+                keys = [c["key"] for c in creds if c.get("key")]
+                if not sub.get("key") and keys:
+                    sub["key"] = keys.pop(0)
+                sub["keys"] = keys
+            else:
+                sub["credentials"] = creds
+
+        if getattr(self, "var_dictionary", None) is not None:
+            spec["dictionary"] = bool(self.var_dictionary.get())
 
         compare = COMPARE_TARGETS.get(self.var_compare.get(), "")
         # 和主引擎选成同一个就没意义了：两栏译文一模一样，还白占一次限流额度
@@ -1071,28 +1228,26 @@ class SettingsWindow:
             startup.apply(want)
 
         name = new_cfg["engine"]["name"]
-        if name == "baidu" and not (
-            new_cfg["engine"].get("baidu", {}).get("appid")
-            and new_cfg["engine"].get("baidu", {}).get("secret")
-        ):
-            self.test_msg.configure(text="百度引擎缺少 APP ID 或密钥，翻译会失败", fg=self.t["error"])
-            return
-        if name == "openai" and not new_cfg["engine"].get("openai", {}).get("api_key"):
-            self.test_msg.configure(text="大模型引擎缺少 API Key，翻译会失败", fg=self.t["error"])
+        missing = {
+            "baidu": "百度引擎缺少 APP ID 或密钥，翻译会失败",
+            "deepl": "DeepL 缺少 API Key，翻译会失败",
+            "youdao": "有道智云缺少应用 ID 或密钥，翻译会失败",
+            "caiyun": "彩云小译缺少 Token，翻译会失败",
+            "openai": "大模型引擎缺少 API Key，翻译会失败",
+        }
+        if self._engine_incomplete(name, new_cfg):
+            self._switch_tab("engine")
+            self.test_msg.configure(text=missing.get(name, "引擎凭据不完整，翻译会失败"), fg=self.t["error"])
             return
 
         # 对照引擎缺密钥不算致命（只是那一栏空着），但要说清楚
         cmp_name = new_cfg["engine"].get("compare") or ""
-        if cmp_name == "baidu" and not (
-            new_cfg["engine"].get("baidu", {}).get("appid")
-            and new_cfg["engine"].get("baidu", {}).get("secret")
-        ):
+        if cmp_name and self._engine_incomplete(cmp_name, new_cfg):
             self._switch_tab("engine")
-            self.test_msg.configure(text="对照引擎选了百度，但还没填 APP ID / 密钥", fg=self.t["error"])
-            return
-        if cmp_name == "openai" and not new_cfg["engine"].get("openai", {}).get("api_key"):
-            self._switch_tab("engine")
-            self.test_msg.configure(text="对照引擎选了大模型，但还没填 API Key", fg=self.t["error"])
+            self.test_msg.configure(
+                text=f"对照引擎选了{ENGINE_LABELS.get(cmp_name, cmp_name)}，但凭据没填全",
+                fg=self.t["error"],
+            )
             return
 
         try:

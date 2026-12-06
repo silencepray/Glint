@@ -43,9 +43,12 @@ _engine_lang = ""
 
 # 没有 OCR 语言包时给用户看的话：把该点哪几项说清楚，别只说"不支持"
 MISSING_HINT = (
-    "这台机器没有 OCR 语言包：设置 → 时间和语言 → 语言 → 中文(或英文) → 语言功能，"
-    "勾选「光学字符识别」并安装，装完重开 Glint"
+    "这台机器没有 OCR 语言包：点这条提示可直达「语言设置」，在中文(或英文) → 语言功能里"
+    "勾选「光学字符识别」安装，装完重开 Glint"
 )
+
+# 点击后会打开的设置页（Windows 11/10 都认这个 URI）
+LANGUAGE_SETTINGS_URI = "ms-settings:regionlanguage"
 
 
 def clean(text: str) -> str:
@@ -157,3 +160,41 @@ def preferred_language() -> str:
         if want in tags:
             return want
     return tags[0] if tags else ""
+
+
+# 界面上一行就能说完的别名，认不出的标签原样保留
+_LANG_ALIAS = {
+    "zh-Hans-CN": "简体中文",
+    "zh-Hant-TW": "繁体中文",
+    "en-US": "英语",
+    "ja-JP": "日语",
+    "ko-KR": "韩语",
+    "fr-FR": "法语",
+    "de-DE": "德语",
+    "es-ES": "西班牙语",
+    "ru-RU": "俄语",
+}
+
+
+def summary() -> str:
+    """给设置页/托盘用的一句话：装了几种、分别是哪些。"""
+    tags = languages()
+    if not tags:
+        return "未安装任何 OCR 语言包（截图翻译不可用）"
+    names = [f"{_LANG_ALIAS.get(t, t)}（{t}）" for t in tags]
+    return f"已装 {len(tags)} 种：" + "、".join(names)
+
+
+def open_language_settings() -> bool:
+    """直接打开系统的「语言」设置页，省得用户自己找。
+
+    打不开（被策略禁掉、系统太老）就返回 False，调用方照旧显示文字提示。
+    """
+    import os
+
+    try:
+        os.startfile(LANGUAGE_SETTINGS_URI)  # noqa: S606 - 固定 URI，不是用户输入
+        return True
+    except Exception:
+        logging.info("打开语言设置失败", exc_info=True)
+        return False

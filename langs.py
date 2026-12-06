@@ -84,6 +84,51 @@ def baidu_code(code: str) -> str:
     return row[3] if row else code
 
 
+# DeepL 只认大写的少数语言码，且中英之外覆盖有限；表里没有就交给它自己 auto
+DEEPL: dict[str, str] = {
+    "zh-CN": "ZH-HANS", "zh-TW": "ZH-HANT", "en": "EN-US", "ja": "JA", "ko": "KO",
+    "fr": "FR", "de": "DE", "es": "ES", "ru": "RU", "pt": "PT-PT", "it": "IT",
+    "nl": "NL", "pl": "PL", "tr": "TR", "uk": "UK", "cs": "CS", "da": "DA",
+    "sv": "SV", "fi": "FI", "el": "EL", "hu": "HU", "ro": "RO", "no": "NB",
+    "ar": "AR", "id": "ID",
+}
+
+# 有道智云的码：繁体是 zh-CHT，日语是 ja，其余基本同 ISO
+YOUDao: dict[str, str] = {
+    "zh-CN": "zh-CHS", "zh-TW": "zh-CHT", "en": "en", "ja": "ja", "ko": "ko",
+    "fr": "fr", "de": "de", "es": "es", "ru": "ru", "pt": "pt", "it": "it",
+    "ar": "ar", "th": "th", "vi": "vi", "id": "id", "ms": "ms", "tr": "tr",
+    "nl": "nl", "pl": "pl", "sv": "sv", "da": "da", "fi": "fi", "no": "no",
+    "cs": "cs", "el": "el", "he": "he", "hi": "hi", "uk": "uk", "ro": "ro",
+    "hu": "hu",
+}
+
+
+def deepl_code(code: str) -> str:
+    return DEEPL.get(code, "")
+
+
+def youdao_code(code: str) -> str:
+    return YOUDao.get(code, "auto")
+
+
+def caiyun_trans_type(source: str, target: str) -> str:
+    """彩云只做中/英/日三语互转，返回它的 trans_type；不支持的组合返回空串。"""
+    def side(code: str) -> str:
+        if code in ("zh-CN", "zh-TW"):
+            return "zh"
+        if code in ("en", "ja"):
+            return code
+        return ""
+
+    src, dst = side(source), side(target)
+    if not dst:
+        return ""
+    if not src or src == dst:
+        return f"auto2{dst}"
+    return f"{src}2{dst}"
+
+
 def lang_label(code: str) -> str:
     """下拉框里的一行文字：中文名 + 代码，方便对照配置文件。"""
     name = lang_name(code)

@@ -64,6 +64,10 @@ $commonArgs = @(
     "--hidden-import", "pystray._win32",
     "--hidden-import", "pynput.keyboard._win32",
     "--hidden-import", "pynput.mouse._win32",
+    # 整窗翻译侧栏在 _ensure_reader() 里延迟导入；uiautomation 只在 selftest 里点过，
+    # 两个都显式带上，缺了分别是"侧栏点了没反应"和"整窗翻译不可用"
+    "--hidden-import", "reader_window",
+    "--hidden-import", "uiautomation",
     "--collect-submodules", "comtypes",
     # OCR 用的是 winrt（pywinrt）：模块在函数里延迟导入，打包器不一定能追到，
     # 这里显式点出来，缺了会出现"截图翻译点了没反应"

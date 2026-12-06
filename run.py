@@ -47,6 +47,7 @@ import threading
 import time
 import tkinter as tk
 import traceback
+import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
@@ -60,8 +61,11 @@ from paths import (
 )
 import history as hist
 import changelog
+import dictionary
 import ocr
 import speech
+import updates
+import window_text
 from translator import (
     Result,
     build_compare_engine,
@@ -121,6 +125,7 @@ DEFAULT_CONFIG: dict = {
         "quit": "<ctrl>+<alt>+q",
         "search": "<ctrl>+/",
         "ocr": "<ctrl>+<alt>+o",
+        "window": "<ctrl>+<alt>+w",
     },
     "capture": {
         "prefer_uia": True,
@@ -134,6 +139,8 @@ DEFAULT_CONFIG: dict = {
         "name": "mymemory",
         # 对照引擎：非空时浮窗分两栏，第二个引擎串行再翻一遍。留空=关闭
         "compare": "",
+        # 选中单个英文单词时改走词典卡（音标/词性/释义/例句）
+        "dictionary": True,
         "mymemory": {"email": ""},
         "openai": {
             "base_url": "https://ark.cn-beijing.volces.com/api/v3",
@@ -141,8 +148,24 @@ DEFAULT_CONFIG: dict = {
             "model": "",
             "temperature": 0.0,
         },
-        "baidu": {"appid": "", "secret": ""},
+        # 每家的 credentials 是"备用密钥组"：主密钥被限流/额度用尽时自动换下一组
+        "baidu": {"appid": "", "secret": "", "credentials": []},
+        "deepl": {
+            # 免费版 key 以 :fx 结尾，付费版不带；endpoint 留空按 key 自动选
+            "key": "",
+            "keys": [],
+            "endpoint": "",
+        },
+        "youdao": {"app_key": "", "app_secret": "", "credentials": []},
+        "caiyun": {"token": ""},
     },
+    # 整窗翻译：UIA 遍历当前窗口的文字，侧栏原文/译文对照
+    "window": {
+        "max_chars": 8000,
+        "timeout_sec": 4.0,
+    },
+    # 启动时静默检查新版本；断网/被墙一律不吵
+    "update": {"check_on_start": True},
     # 朗读（Windows 自带 SAPI，零新增依赖）
     "speech": {
         "enabled": True,
@@ -331,6 +354,15 @@ def load_config() -> dict:
     return cfg
 
 
+def update_menu_label(info, checking: bool = False) -> str:
+    """托盘里那条菜单的文案。pystray 的菜单项不支持着色，用红点前缀代替"标红"。"""
+    if info is not None:
+        return f"🔴 有新版本 {info.version} › 下载"
+    if checking:
+        return "正在检查更新…"
+    return "检查更新…"
+
+
 # --------------------------------------------------------------------------
 # 主应用
 # --------------------------------------------------------------------------
@@ -365,6 +397,14 @@ class App:
         self.tray = None
         self._updated_from = ""   # 非空表示这次启动是升级后第一次
         self._sniping = False     # 正在框选截图（此时忽略鼠标拖选）
+
+        # 整窗翻译：侧栏是独立窗口，只在第一次用到时现建
+        self.reader = None
+        self._last_window_hwnd = 0
+        self._reader_rect = (0, 0, 0, 0)
+        # 检查更新：拿到的新版本信息放这儿，托盘菜单据此改文案
+        self._update_info = None
+        self._checking_update = False
 
         self.root = tk.Tk()
         self.root.withdraw()
@@ -468,6 +508,8 @@ class App:
                 mapping[combo] = functools.partial(self._hot_action, key)
             elif key == "ocr":
                 mapping[combo] = self._hot_ocr
+            elif key == "window":
+                mapping[combo] = self._hot_window
             else:
                 mapping[combo] = functools.partial(self._hot_translate, key)
         return mapping
@@ -475,10 +517,19 @@ class App:
     # ---- 以下回调都运行在 pynput 的监听线程，只能往队列里塞事件 ----
 
     def _in_rect(self, x: int, y: int) -> bool:
-        if not self._popup_visible:
-            return False
-        x0, y0, x1, y1 = self._rect
-        return x0 <= x <= x1 and y0 <= y <= y1
+        """这个点落在我们自己的窗口里吗？（浮窗或整窗翻译侧栏）
+
+        侧栏是常开的：用户在侧栏里选中译文想复制时，绝不能又触发一次划词。
+        """
+        if self._popup_visible:
+            x0, y0, x1, y1 = self._rect
+            if x0 <= x <= x1 and y0 <= y <= y1:
+                return True
+        if self.reader is not None:
+            x0, y0, x1, y1 = self._reader_rect
+            if x1 > x0 and x0 <= x <= x1 and y0 <= y <= y1:
+                return True
+        return False
 
     def _on_click(self, x, y, button, pressed) -> None:
         try:
@@ -571,6 +622,10 @@ class App:
         """截图翻译：真正干活要在主线程（Tk 要建覆盖窗），这里只递个事件。"""
         self.events.put({"kind": "ocr"})
 
+    def _hot_window(self) -> None:
+        """整窗翻译：同样只在主线程建窗，这里递事件。"""
+        self.events.put({"kind": "window"})
+
     def _hot_reload(self) -> None:
         self.events.put({"kind": "reload"})
 
@@ -618,6 +673,16 @@ class App:
             self._retry_last()
         elif kind == "ocr":
             self._start_ocr()
+        elif kind == "window":
+            self._start_window()
+        elif kind == "window_ready":
+            self._on_window_ready(ev)
+        elif kind == "window_done":
+            self._on_window_done(ev)
+        elif kind == "window_error":
+            self._on_window_error(ev)
+        elif kind == "update_checked":
+            self._on_update_checked(ev)
         elif kind == "error":
             self._on_error(ev)
         elif kind == "speech_ready":
@@ -741,6 +806,21 @@ class App:
         """
         try:
             used_fallback = False
+            # 单个英文单词交给词典：整句翻译会把音标、词性、例句全丢掉，
+            # 而这三样恰恰是"查一个词"最想要的
+            if (action == "translate"
+                    and self.cfg.get("engine", {}).get("dictionary", True)
+                    and dictionary.is_word(text.strip())):
+                card = None
+                try:
+                    card = dictionary.card(text.strip(), self.engine, target)
+                except Exception:
+                    logging.info("词典查询失败，改走整句翻译", exc_info=True)
+                if card is not None:
+                    self.events.put({
+                        "kind": "done", "rid": rid, "result": card, "fallback": False,
+                    })
+                    return
             if action == "search":
                 import codegen
 
@@ -792,6 +872,8 @@ class App:
             self.popup.show(
                 "", target, ((x0 + x1) // 2, (y0 + y1) // 2), error=ocr.MISSING_HINT,
             )
+            # 提示之后紧跟一个"要不要现在去装"的询问：光说路径没人真去翻设置
+            self.root.after(200, self._offer_ocr_language_pack)
             return
 
         # 框选必须在这一刻做完：晚一步用户已经切走窗口，截到的东西就不对了
@@ -849,6 +931,268 @@ class App:
 
         self.events.put({"kind": "grabbed", "rid": rid, "text": text, "method": "ocr"})
         self._translate_text(rid, text, target, "translate")
+
+    # ------------------------------------------------------------ 整窗翻译
+
+    def _own_hwnds(self) -> set[int]:
+        """自己这些窗口的句柄：整窗翻译不能把我们自己的界面当源。
+
+        Tk 的 Toplevel 在 Windows 上套了两层，winfo_id() 是里层，
+        GetForegroundWindow() 拿到的是外层，所以两层都记进来。
+        """
+        out: set[int] = set()
+        for win in (
+            getattr(self.popup, "win", None),
+            getattr(self.reader, "win", None),
+            getattr(self.settings_win, "win", None),
+            getattr(self.history_win, "win", None),
+        ):
+            try:
+                if win is not None and win.winfo_exists():
+                    hwnd = int(win.winfo_id())
+                    out.add(hwnd)
+                    out.add(window_text.root_hwnd(hwnd))
+            except Exception:
+                pass
+        return out
+
+    def _ensure_reader(self):
+        if self.reader is not None and self.reader.win is not None:
+            try:
+                if self.reader.win.winfo_exists():
+                    return self.reader
+            except tk.TclError:
+                pass
+        from reader_window import ReaderWindow
+
+        self.reader = ReaderWindow(
+            self.root, self.cfg,
+            on_refresh=self._refresh_window,
+            on_closed=self._on_reader_closed,
+        )
+        return self.reader
+
+    def _start_window(self, hwnd: int = 0) -> None:
+        """整窗翻译：UIA 遍历目标窗口的文字，交给侧栏对照显示。"""
+        if self.paused:
+            return
+        own = self._own_hwnds()
+        if not hwnd:
+            hwnd = window_text.foreground_hwnd()
+        hwnd = window_text.root_hwnd(hwnd)
+        if window_text.should_skip(hwnd, own):
+            # 从托盘菜单点进来时前台是任务栏；退回去翻"上一次那个窗口"
+            hwnd = self._last_window_hwnd
+        if not hwnd or window_text.should_skip(hwnd, own):
+            logging.info("整窗翻译：没有可翻的窗口")
+            x, y = self.root.winfo_pointerxy()
+            self.popup.show(
+                "", self.cfg.get("target_lang", "zh-CN"), (x, y),
+                error="整窗翻译：先把要翻的窗口切到前台，再按热键（或从托盘菜单选一次）",
+            )
+            return
+
+        self._last_window_hwnd = hwnd
+        title = window_text.window_title(hwnd)
+        if title.startswith(APP_TITLE):        # 上一层判断漏了也别翻自己
+            logging.info("整窗翻译：前台是我们自己，跳过")
+            return
+        logging.info("整窗翻译开始：%s（hwnd=%s）", title or "(无标题)", hwnd)
+
+        reader = self._ensure_reader()
+        reader.show(title=title, origin="正在读取窗口文字…", translated="", loading=True)
+
+        threading.Thread(
+            target=self._window_worker, args=(hwnd,), daemon=True, name="window",
+        ).start()
+
+    def _window_worker(self, hwnd: int) -> None:
+        """后台线程：取字 → 判语言 → 翻译 → 递回主线程。"""
+        conf = self.cfg.get("window") or {}
+        try:
+            got = window_text.collect(
+                hwnd,
+                max_chars=int(conf.get("max_chars", 8000)),
+                timeout=float(conf.get("timeout_sec", 4.0)),
+            )
+        except Exception as e:
+            logging.exception("整窗取字失败")
+            self.events.put({"kind": "window_error", "msg": f"读窗口文字失败：{e}"})
+            return
+
+        if not got.ok:
+            self.events.put({
+                "kind": "window_error",
+                "msg": "这个窗口读不到文字（自绘界面、游戏、部分 Java 程序没有 UIA 文本），换个窗口试试",
+            })
+            return
+
+        text = got.text
+        src = detect_lang(text)
+        target = self.cfg.get("target_lang", "zh-CN")
+        # 原文已经是目标语言时自动换个方向：翻成中文的页面再翻成中文毫无意义
+        if src == target:
+            target = "en" if str(src).startswith("zh") else "zh-CN"
+
+        notice = "窗口文字太多，只翻了前 %s 字" % len(text) if got.truncated else ""
+        self.events.put({
+            "kind": "window_ready", "title": got.title or window_text.window_title(hwnd),
+            "origin": text, "target": target, "src": src, "notice": notice,
+        })
+
+        try:
+            result, used_fallback = translate_with_fallback(
+                self.engine, self.compare_engine, text, target,
+            )
+        except Exception as e:
+            from translator import TranslationError
+
+            msg = str(e) if isinstance(e, TranslationError) else f"翻译失败：{e}"
+            logging.warning("整窗翻译失败：%s", msg)
+            self.events.put({"kind": "window_error", "msg": msg})
+            return
+
+        self.events.put({
+            "kind": "window_done", "result": result, "fallback": used_fallback,
+        })
+
+    def _refresh_window(self) -> None:
+        """侧栏上的「重新取字」：目标窗口还是上次那个，重新读一遍。"""
+        if self._last_window_hwnd:
+            self._start_window(self._last_window_hwnd)
+
+    def _on_reader_closed(self) -> None:
+        logging.info("整窗翻译侧栏已收起")
+
+    def _on_window_ready(self, ev: dict) -> None:
+        reader = self._ensure_reader()
+        reader.show(
+            title=ev.get("title", ""),
+            origin=ev.get("origin", ""),
+            translated="",
+            target_lang=ev.get("target", "zh-CN"),
+            source_lang=ev.get("src", "auto"),
+            notice=ev.get("notice", ""),
+            loading=True,
+        )
+
+    def _on_window_done(self, ev: dict) -> None:
+        result = ev["result"]
+        reader = self._ensure_reader()
+        notice = ""
+        if ev.get("fallback"):
+            notice = f"主引擎失败，已用 {result.engine or '备用引擎'} 兜底"
+        reader.update_result(result.text or "", engine=result.engine or "", notice=notice)
+        logging.info(
+            "整窗翻译完成 engine=%s %sms %s字 -> %s",
+            result.engine or "?", result.elapsed_ms, len(result.text or ""), result.target_lang,
+        )
+
+    def _on_window_error(self, ev: dict) -> None:
+        msg = (ev.get("msg") or "整窗翻译失败").strip()
+        if self.reader is not None and self.reader.win is not None:
+            try:
+                if self.reader.win.winfo_exists():
+                    self.reader.update_result("", notice=msg)
+                    return
+            except tk.TclError:
+                pass
+        x, y = self.root.winfo_pointerxy()
+        self.popup.show("", self.cfg.get("target_lang", "zh-CN"), (x, y), error=msg)
+
+    # ------------------------------------------------------------ 检查更新
+
+    def _start_update_check(self, manual: bool = False) -> None:
+        """起一个后台线程问 GitHub。断网/被墙都只是"没查到"，绝不打扰使用。"""
+        if self._checking_update:
+            return
+        self._checking_update = True
+        threading.Thread(
+            target=self._update_worker, args=(manual,), daemon=True, name="update",
+        ).start()
+
+    def _update_worker(self, manual: bool) -> None:
+        info = None
+        try:
+            info = updates.check(__version__, timeout=6.0)
+        except Exception:
+            # updates.check 本身吞所有异常，这里再兜一层：更新检查永远不许崩
+            logging.info("检查更新出现意外异常", exc_info=True)
+        self.events.put({"kind": "update_checked", "info": info, "manual": manual})
+
+    def _on_update_checked(self, ev: dict) -> None:
+        self._checking_update = False
+        info = ev.get("info")
+        manual = bool(ev.get("manual"))
+        self._update_info = info
+
+        if self.tray is not None:
+            try:
+                self.tray.update_menu()
+            except Exception:
+                pass
+
+        if info is None:
+            if manual:
+                x, y = self.root.winfo_pointerxy()
+                self.popup.show(
+                    "", self.cfg.get("target_lang", "zh-CN"), (x, y),
+                    notice=f"当前已是最新版本 {__version__}（查不到发布页时会这样显示）",
+                )
+            return
+
+        logging.info("发现新版本 %s（当前 %s）", info.version, __version__)
+        if manual:
+            x, y = self.root.winfo_pointerxy()
+            self.popup.show(
+                "", self.cfg.get("target_lang", "zh-CN"), (x, y),
+                notice=f"发现新版本 {info.version}：点托盘菜单里的那一项去下载",
+            )
+            return
+        if self.tray is not None:
+            msg = f"当前 {__version__}，新版 {info.version}"
+            if info.notes:
+                msg += f"\n{info.notes}"
+            try:
+                self.tray.notify(msg, title=f"{APP_TITLE} 有新版本")
+            except Exception:
+                logging.info("新版本气泡没弹出来", exc_info=True)
+
+    def _update_menu_text(self, item=None) -> str:
+        return update_menu_label(self._update_info, self._checking_update)
+
+    def _on_update_menu(self) -> None:
+        """托盘线程里跑：有新版就开浏览器，没有就查一次。"""
+        info = self._update_info
+        if info is not None:
+            url = info.url or updates.RELEASES_PAGE
+            logging.info("打开发布页：%s", url)
+            try:
+                webbrowser.open(url)
+            except Exception:
+                logging.info("打开浏览器失败", exc_info=True)
+            return
+        self._start_update_check(manual=True)
+
+    # ------------------------------------------------------------ OCR 语言包
+
+    def _offer_ocr_language_pack(self) -> None:
+        """缺语言包时不止给一句话，直接提供"打开系统语言设置"的按钮。"""
+        from tkinter import messagebox
+
+        detail = ocr.summary()
+        if not messagebox.askyesno(
+            "缺少 OCR 语言包",
+            f"{ocr.MISSING_HINT}\n\n当前状态：{detail}\n\n现在就打开「语言设置」吗？",
+            parent=self.root,
+        ):
+            return
+        if not ocr.open_language_settings():
+            messagebox.showinfo(
+                "没能打开设置页",
+                "请手动打开：设置 → 时间和语言 → 语言 → 中文/英文 → 语言功能",
+                parent=self.root,
+            )
 
     # ------------------------------------------------------------ 结果回填（主线程）
 
@@ -1078,6 +1422,14 @@ class App:
         except Exception:
             logging.exception("刷新浮窗主题失败")
 
+        # 侧栏的配色/字号跟着配置走：直接销毁，下次打开按新配置重建
+        if self.reader is not None:
+            try:
+                self.reader.destroy()
+            except Exception:
+                logging.info("重建整窗翻译侧栏失败", exc_info=True)
+            self.reader = None
+
         # 快捷键改了就当场换掉监听，不用重启（旧组合已经注册过，不换就是"改了没反应"）
         self._reregister_hotkeys()
 
@@ -1216,8 +1568,10 @@ class App:
                 lambda *a: self.events.put({"kind": "toggle_pause"}),
             ),
             pystray.MenuItem("打开配置目录", lambda *a: self._open_config_dir()),
+            pystray.MenuItem("整窗翻译…", lambda *a: self.events.put({"kind": "window"})),
             pystray.MenuItem("截图翻译…", lambda *a: self.events.put({"kind": "ocr"})),
             pystray.MenuItem("翻译历史…", lambda *a: self.events.put({"kind": "history"})),
+            pystray.MenuItem(self._update_menu_text, lambda *a: self._on_update_menu()),
             pystray.MenuItem("打开日志目录", lambda *a: self._open_log_dir()),
             pystray.MenuItem(f"关于 {APP_TITLE}…", lambda *a: self._about()),
             pystray.Menu.SEPARATOR,
@@ -1297,6 +1651,20 @@ class App:
                               y0 + self.popup.win.winfo_height())
             except Exception:
                 self._rect = (0, 0, 0, 0)
+
+        # 侧栏的矩形也缓存一份：监听线程要判断鼠标是不是压在我们自己的窗口上
+        self._reader_rect = (0, 0, 0, 0)
+        if self.reader is not None and self.reader.win is not None:
+            try:
+                if self.reader.win.winfo_exists() and self.reader.win.winfo_ismapped():
+                    x0 = self.reader.win.winfo_rootx()
+                    y0 = self.reader.win.winfo_rooty()
+                    self._reader_rect = (
+                        x0, y0, x0 + self.reader.win.winfo_width(),
+                        y0 + self.reader.win.winfo_height(),
+                    )
+            except Exception:
+                self._reader_rect = (0, 0, 0, 0)
 
     def _reload(self) -> None:
         from capturer import SelectionCapturer
@@ -1400,6 +1768,10 @@ class App:
             # 托盘图标是另起线程 run 的，立刻 notify 会被丢弃（图标还没注册进任务栏），
             # 等两秒半，用户也来得及看到右下角冒出来
             self.root.after(2500, self._notify_updated)
+        # 启动时的静默检查：等 6 秒，让托盘、热键、浮窗先就位；
+        # 结果只进菜单文案，不弹窗（国内直连 GitHub 大概率失败）
+        if (self.cfg.get("update") or {}).get("check_on_start", True):
+            self.root.after(6000, lambda: self._start_update_check(manual=False))
         if open_settings_first:
             self.root.after(250, self._open_settings)
         if open_history_first:
@@ -1596,6 +1968,29 @@ def run_selftest() -> int:
             rec("ocr               : 没有语言包（截图翻译会提示安装，其余功能不受影响）")
     except Exception as e:
         rec(f"ocr               : FAIL {e}")
+
+    rec("")
+    try:
+        import dictionary
+        import reader_window  # noqa: F401
+        import updates
+        import window_text
+
+        cfg_now = load_config()
+        eng = cfg_now.get("engine") or {}
+        on = [n for n in ("mymemory", "baidu", "deepl", "youdao", "caiyun", "openai")
+              if n in eng]
+        rec(f"engines           : {len(on)} 种可配 · 当前 {eng.get('name')}")
+        rec(f"dictionary        : {'开启' if eng.get('dictionary', True) else '关闭'}"
+            f"（{dictionary.ENDPOINT}）")
+        rec(f"window translate  : 就绪 · 单次最多 {window_text.MAX_NODES} 个控件"
+            f" / 文档正文优先（{window_text.MAIN_MIN_CHARS}+ 字的编辑框同理）")
+        rec(f"update check      : "
+            f"{'开机检查' if (cfg_now.get('update') or {}).get('check_on_start', True) else '不检查'}"
+            f" · 当前 {__version__}")
+        rec(f"ocr 语言包        : {ocr.summary()}")
+    except Exception as e:
+        rec(f"新模块            : FAIL {e}")
 
     text = "\n".join(lines)
     out = os.path.join(BASE_DIR, "selftest.log")

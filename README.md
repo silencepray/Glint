@@ -47,6 +47,10 @@ python run.py --selftest   # 环境自检，结果写到 selftest.log
 
 需要：Python 3.10+、`pynput`、`uiautomation`、`comtypes`、`pillow`、`pystray`。
 
+### 升级后
+
+换个新版覆盖旧文件即可，配置和历史都在，不用重配。装好第一次启动，托盘会弹一句"这版多了什么"，只弹一次——完整版本说明在仓库根的 `CHANGELOG.md`，改了什么、哪版改的都记在那儿。想再看一眼自己的版本：托盘右键 →「关于 Glint…」，里面也列了本版新增。
+
 ---
 
 ## 二、怎么触发
@@ -273,6 +277,8 @@ startup.py      开机自启：HKCU Run 键读写、路径自愈
 codegen.py      搜索：抓百度结果页（必应 RSS 兜底），抽标题 + 摘要
 theme.py        色板、混色、跟随系统深浅色
 version.py      版本号（唯一来源）
+changelog.py    每版一句话亮点（升级气泡和"关于"用）
+CHANGELOG.md    版本说明（用户看的长文）
 config.json     配置（首次运行自动生成）
 make_icon.py    生成 assets/app.ico
 make_versionfile.py 生成 build/version_info.txt（exe 属性里的版本号/产品名）
@@ -306,6 +312,7 @@ python -m pytest            # 只跑测试，约 2 秒
 | `tests/test_uia_skip.py` | UIA 连续失败计数、达阈值后跳过、成功清零、按进程隔离、手动重置 |
 | `tests/test_versionfile.py` | 版本号补齐/截断到四段、各字符串字段齐全、生成的是合法 Python 文本、中文语言表 |
 | `tests/test_speech.py` | 朗读文案压空白与截断、音色按语言挑（挑不到返回 -1）、语速/音量夹取、配置开关缺省值、Speaker 队列行为（连点只读后一句、停止、退出） |
+| `tests/test_changelog.py` | 每个登记了气泡文案的版本在 `CHANGELOG.md` 里都有标题、当前版本已排上、亮点长度不超气泡、未知版本返回空 |
 
 加新功能时顺手补一条：这几个函数都是"改了不报错、但行为会悄悄变"的类型。
 

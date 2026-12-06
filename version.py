@@ -9,7 +9,7 @@ from __future__ import annotations
 
 APP_NAME = "Glint"
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 # 方便按数字比较（升级提示、日志判断都能用），别用它拼显示字符串
 VERSION_TUPLE = tuple(int(p) for p in __version__.split("."))

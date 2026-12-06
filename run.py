@@ -59,6 +59,7 @@ from paths import (
     STATE_DIR,
 )
 import history as hist
+import changelog
 import speech
 from translator import (
     Result,
@@ -239,17 +240,21 @@ def save_config(cfg: dict) -> None:
         logging.warning("写配置失败：%s", e)
 
 
-def sync_last_version(cfg: dict) -> None:
-    """把当前版本记进 config，下次启动就能知道用户是从哪版升上来的。"""
+def sync_last_version(cfg: dict) -> str:
+    """把当前版本记进 config，返回"用户原来装的是哪版"。
+
+    返回值非空就说明刚升级过，调用方可以据此弹个升级提示。
+    """
     last = str(cfg.get("last_version") or "").strip()
     if last == __version__:
-        return
+        return ""
     if last:
         logging.info("版本变化：%s → %s", last, __version__)
     else:
         logging.info("首次运行，记录版本 %s", __version__)
     cfg["last_version"] = __version__
     save_config(cfg)
+    return last
 
 
 # --------------------------------------------------------------------------
@@ -356,6 +361,7 @@ class App:
         self.settings_win = None
         self.history_win = None
         self.tray = None
+        self._updated_from = ""   # 非空表示这次启动是升级后第一次
 
         self.root = tk.Tk()
         self.root.withdraw()
@@ -1134,6 +1140,25 @@ class App:
         except Exception:
             pass
 
+    def _notify_updated(self) -> None:
+        """升级后第一次启动，用托盘气泡说一句这版多了什么。
+
+        只弹一次：sync_last_version() 已经把新版本号写进 config 了，
+        下次启动返回值是空串，这里根本不会被排进 after。
+        """
+        old = self._updated_from
+        what = changelog.highlights(__version__)
+        logging.info("升级提示：%s → %s（%s）", old, __version__, what or "无亮点登记")
+        icon = self.tray
+        if icon is None:
+            return
+        msg = f"{what}（从 {old} 升级）" if what else f"从 {old} 升级，暂无版本说明"
+        try:
+            icon.notify(msg, title=f"{APP_NAME} 已更新到 {__version__}")
+        except Exception:
+            # 气泡弹不出来不影响使用（系统通知被关了、专注助手开着都会这样）
+            logging.warning("升级气泡没弹出来", exc_info=True)
+
     def _about(self) -> None:
         """版本信息一次性交代清楚：用户报问题时这三行就够了。"""
         from tkinter import messagebox
@@ -1141,6 +1166,11 @@ class App:
         cfg_path = CONFIG_PATH
         lines = [
             f"{APP_NAME} {__version__}",
+        ]
+        what = changelog.bullets(__version__, limit=5)
+        if what:
+            lines += ["本版新增："] + [f"  · {b}" for b in what]
+        lines += [
             "",
             f"程序目录：{BASE_DIR}",
             f"配置：{cfg_path}",
@@ -1255,12 +1285,18 @@ class App:
         # 签名由 tkinter 决定，不能省参数；这里不做任何恢复，写完日志继续跑
         report_crash(exc_type, exc, tb, "界面回调")
 
-    def run(self, open_settings_first: bool = False, open_history_first: bool = False) -> None:
+    def run(self, open_settings_first: bool = False, open_history_first: bool = False,
+            updated_from: str = "") -> None:
+        self._updated_from = updated_from
         self.start_listeners()
         self.start_tray()
         # tkinter 回调里抛的异常默认只往 stderr 打（打包后是 None，等于吞掉）
         self.root.report_callback_exception = self._on_tk_crash
         self.root.after(30, self._poll)
+        if updated_from:
+            # 托盘图标是另起线程 run 的，立刻 notify 会被丢弃（图标还没注册进任务栏），
+            # 等两秒半，用户也来得及看到右下角冒出来
+            self.root.after(2500, self._notify_updated)
         if open_settings_first:
             self.root.after(250, self._open_settings)
         if open_history_first:
@@ -1509,7 +1545,7 @@ def main() -> int:
         return 1
 
     cfg = app.cfg
-    sync_last_version(cfg)
+    updated_from = sync_last_version(cfg)
     if not getattr(sys, "frozen", False):
         print(f"{APP_NAME} {__version__} 已启动（托盘运行，按 Ctrl+Alt+Q 退出）")
         print(f"  默认目标语言：{cfg.get('target_lang')}")
@@ -1520,6 +1556,7 @@ def main() -> int:
     app.run(
         open_settings_first="--settings" in sys.argv,
         open_history_first="--history" in sys.argv,
+        updated_from=updated_from,
     )
     return 0
 

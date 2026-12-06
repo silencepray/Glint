@@ -8,7 +8,7 @@
 - 30 种语言，界面和翻译引擎都内置
 - 免密钥即可用（默认 MyMemory），也能换百度翻译或任意 OpenAI 兼容大模型
 - 浅色 / 深色双主题，跟随系统
-- 三选项卡设置窗口，改完即生效，不用重启
+- 四选项卡设置窗口（含热键录制），改完即生效，不用重启
 - 托盘常驻，一键暂停
 - 可开机自启，开关在设置里
 - `Ctrl+/` 直接搜选中的词，前几条结果（标题 + 摘要）在浮窗里看，不弹浏览器
@@ -47,7 +47,9 @@ python run.py --selftest   # 环境自检，结果写到 selftest.log
 | **双击选词** | 双击选中一个词，自动翻译（默认关闭） |
 | **热键** | 先选中文字，再按快捷键，立刻翻译 |
 
-热键在 `config.json` 的 `hotkeys` 段里改，改完按 `Ctrl+Alt+R` 重载，或从托盘重新打开设置：
+热键在 **设置 → 快捷键** 页里改：点一下那个键，直接按下你想用的组合，保存即生效（不用重启）。
+至少带 Ctrl 或 Alt；两个动作不能用同一个组合；留空的项不注册。
+真出问题时也能手改 `config.json` 的 `hotkeys` 段，改完按 `Ctrl+Alt+R` 重载。
 
 | 键 | 作用 |
 |---|---|
@@ -107,13 +109,20 @@ python run.py --selftest   # 环境自检，结果写到 selftest.log
 
 ## 四、设置窗口
 
-托盘右键 →「打开设置…」，或按 `Ctrl+Alt+S`。三个选项卡：
+托盘右键 →「打开设置…」，或按 `Ctrl+Alt+S`。四个选项卡：
 
 **常规**
 - 目标语言（30 种）
+- 搜索内容：`Ctrl+/` 搜索时在前面拼哪种语言
 - 触发方式：拖选自动 / 仅热键
 - 双击选词、最短触发长度
 - 开机自启：登录 Windows 后自动在后台启动（写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，只有打包成 exe 后才生效；exe 挪了位置，下次启动会自动把注册表里的路径改过来）
+
+**快捷键**
+- 7 个动作各占一行，点一下进入录制态，直接按下组合键就录进去（按 Esc 取消）
+- 保存前校验：没带 Ctrl/Alt 的拒绝、两个动作抢同一组合拒绝、和 `Ctrl+C/V/A/Z` 撞车会先问一句
+- 录制期间会临时停掉全局热键，避免按下旧组合时程序先执行一遍（比如把 `Ctrl+Alt+Q` 改成别的）
+- 保存后就换掉监听，立即生效
 
 **翻译引擎**
 - MyMemory（免费，无需密钥，质量一般，有频率限制）
@@ -197,7 +206,7 @@ capturer.py     取词：UIA 优先 + 剪贴板兜底
 translator.py   翻译：三引擎 + 缓存 + 长文分段
 langs.py        30 种语言表：显示名、MyMemory 码、百度码、本地检测
 popup.py        浮窗：卡片式布局、双主题、淡入、加载动画
-settings.py     设置窗口：三选项卡
+settings.py     设置窗口：四选项卡（常规 / 快捷键 / 引擎 / 外观）
 startup.py      开机自启：HKCU Run 键读写、路径自愈
 codegen.py      搜索：抓百度结果页（必应 RSS 兜底），抽标题 + 摘要
 theme.py        色板、混色、跟随系统深浅色
@@ -226,6 +235,7 @@ python -m pytest            # 只跑测试，约 2 秒
 | `tests/test_translator_text.py` | `clean_output()` 实体与制表符、`chunk_text()` 分段边界与硬切、`CachedEngine` 命中/淘汰/失败不缓存 |
 | `tests/test_config.py` | `deep_merge()` 合并语义、老配置 `hotkeys.code` 清理、配置损坏回退、`last_version` 记录、`_skip_point` 边界 |
 | `tests/test_codegen.py` | `query_of()` 补词规则（前缀/后缀/普通搜索/已含语言名）、`search_url()` 各引擎 |
+| `tests/test_hotkeys.py` | `format_combo()` / `normalize_combo()` 写法转换、`combo_from_press()` 按键换算、`validate_hotkeys()` 重复/无修饰/撞车校验 |
 
 加新功能时顺手补一条：这几个函数都是"改了不报错、但行为会悄悄变"的类型。
 
@@ -260,9 +270,8 @@ python -m pytest            # 只跑测试，约 2 秒
 `crash.log` 超过 256 KB 会自动把旧内容挪成 `crash.log.1`，只留一份，不会无限涨。
 
 **按了热键没反应**
-先看 `translator.log` 里有没有 `触发翻译 ... instant=True`。
-- 有 → 热键正常，问题在取词（见下一条）
-- 没有 → 热键没被识别。确认没有别的软件占用同一组合键，或在 `config.json` 里换一组
+九成是组合键没录对或被别的软件占用：去 **设置 → 快捷键** 页重新录一次，改成 `Ctrl+Alt+` 加一个字母/功能键通常立刻就好。
+还不行就看 `translator.log` 里有没有 `触发翻译 ... instant=True`——有说明热键生效了，问题在取词（见下一条）；没有就是系统层面没收到这个组合。
 
 **浮窗没出来，日志写「取词为空」**
 说明那个位置没有可读的选区。日志会写清原因：

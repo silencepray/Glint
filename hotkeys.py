@@ -83,6 +83,155 @@ def parse_combo(combo: str) -> tuple[frozenset, int]:
     return frozenset(mods), vk
 
 
+# --------------------------------------------------------------------------
+# 组合键的读写与校验（设置窗口用；都是纯函数，方便单测）
+# --------------------------------------------------------------------------
+
+_MOD_ORDER = ("ctrl", "alt", "shift", "cmd")
+
+_MOD_TOKENS = {
+    "<ctrl>": "ctrl", "<ctrl_l>": "ctrl", "<ctrl_r>": "ctrl",
+    "<alt>": "alt", "<alt_l>": "alt", "<alt_r>": "alt", "<alt_gr>": "alt",
+    "<shift>": "shift", "<shift_l>": "shift", "<shift_r>": "shift",
+    "<cmd>": "cmd", "<cmd_l>": "cmd", "<cmd_r>": "cmd",
+}
+
+_MOD_PRETTY = {"ctrl": "Ctrl", "alt": "Alt", "shift": "Shift", "cmd": "Win"}
+
+# Windows 虚拟键码 → 配置里写的字符。字母数字单独处理，这里只列标点
+_VK_CHARS = {
+    0xBA: ";", 0xBB: "=", 0xBC: ",", 0xBD: "-", 0xBE: ".",
+    0xBF: "/", 0xC0: "`", 0xDB: "[", 0xDC: "\\", 0xDD: "]", 0xDE: "'",
+}
+
+# 这几组被几乎所有编辑器占用，选它们当全局热键等于按了没反应
+_RESERVED = {
+    frozenset({"ctrl"}): {0x43: "C", 0x56: "V", 0x41: "A", 0x5A: "Z"},
+}
+
+
+def _split(combo: str) -> tuple[list[str], str | None]:
+    """拆成 (修饰键列表, 主键原文)。主键缺失返回 None。"""
+    mods: list[str] = []
+    main: str | None = None
+    for part in str(combo or "").split("+"):
+        token = part.strip()
+        if not token:
+            continue
+        name = _MOD_TOKENS.get(token.lower())
+        if name:
+            if name not in mods:
+                mods.append(name)
+        else:
+            main = token
+    return mods, main
+
+
+def normalize_combo(combo: str) -> str:
+    """统一成 "<ctrl>+<alt>+t"：修饰键按固定顺序、去重、去空格。
+
+    解析不了的（比如手写时多打了个加号）原样返回，交给 parse_combo 报错。
+    """
+    mods, main = _split(combo)
+    if main is None:
+        return str(combo or "").strip()
+    ordered = [m for m in _MOD_ORDER if m in mods]
+    return "+".join([f"<{m}>" for m in ordered] + [main])
+
+
+def format_combo(combo: str) -> str:
+    """给人看的写法："<ctrl>+<alt>+t" → "Ctrl + Alt + T"。空串返回"未设置"。"""
+    text = str(combo or "").strip()
+    if not text:
+        return "未设置"
+    mods, main = _split(text)
+    if main is None:
+        return text
+
+    def pretty_token(token: str) -> str:
+        if token.startswith("<") and token.endswith(">"):
+            inner = token[1:-1]
+            if inner.lower() in _MOD_PRETTY:
+                return _MOD_PRETTY[inner.lower()]
+            return inner.upper()          # <f1> → F1, <space> → SPACE
+        return token.upper() if len(token) == 1 else token
+
+    parts = [_MOD_PRETTY[m] for m in _MOD_ORDER if m in mods]
+    parts.append(pretty_token(main))
+    return " + ".join(parts)
+
+
+def token_of_vk(vk: int) -> str | None:
+    """虚拟键码 → 配置里的主键写法。不认识的键返回 None。"""
+    if 0x41 <= vk <= 0x5A:                 # A-Z
+        return chr(vk).lower()
+    if 0x30 <= vk <= 0x39:                 # 0-9
+        return chr(vk)
+    if 0x70 <= vk <= 0x87:                 # F1-F24
+        return f"<f{vk - 0x6F}>"
+    return _VK_CHARS.get(vk)
+
+
+def combo_from_press(vk: int, mods) -> str | None:
+    """把"按下了一个键 + 当前按住的修饰键"拼成组合键字符串。
+
+    没有修饰键、或这个键写不进配置（比如单独的 Shift）时返回 None，
+    由调用方提示用户重按。
+    """
+    token = token_of_vk(vk)
+    if token is None:
+        return None
+    ordered = [m for m in _MOD_ORDER if m in set(mods or ())]
+    if not ordered:
+        return None
+    combo = "+".join([f"<{m}>" for m in ordered] + [token])
+    try:
+        parse_combo(combo)
+    except Exception:
+        return None
+    return combo
+
+
+def validate_hotkeys(hotkeys: dict, labels: dict | None = None) -> tuple[list[str], list[str]]:
+    """保存前检查：(错误, 警告)。错误拦保存，警告只提示。
+
+    三类问题：写法解析不了、没有修饰键、两个动作抢同一个组合。
+    另外给一条"和复制粘贴类快捷键撞车"的警告——不拦，用户可能就是要。
+    """
+    labels = labels or {}
+    errors: list[str] = []
+    warnings: list[str] = []
+    seen: dict[tuple, str] = {}
+
+    for name, combo in (hotkeys or {}).items():
+        if str(name).startswith("_"):
+            continue
+        text = str(combo or "").strip()
+        label = labels.get(name, name)
+        if not text:
+            continue                      # 留空 = 不注册这个热键
+        try:
+            mods, vk = parse_combo(text)
+        except Exception as e:
+            errors.append(f"{label}：写法无效（{e}）")
+            continue
+
+        if not mods:
+            errors.append(f"{label}：至少要带 Ctrl 或 Alt")
+            continue
+
+        key = (mods, vk)
+        if key in seen:
+            errors.append(f"{label} 和 {seen[key]} 用了同一个组合键")
+        else:
+            seen[key] = label
+
+        char = _RESERVED.get(mods, {}).get(vk)
+        if char:
+            warnings.append(f"{label}：Ctrl+{char} 是通用编辑快捷键，会和别的程序抢")
+    return errors, warnings
+
+
 class HotkeyListener:
     """替代 keyboard.GlobalHotKeys。组合键精确匹配修饰键，长按不重复触发。"""
 

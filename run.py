@@ -385,14 +385,44 @@ class App:
 
         hotkeys = self._build_hotkey_map()
         if hotkeys:
-            try:
-                from hotkeys import HotkeyListener
+            self._reregister_hotkeys()
 
-                self._hotkey_obj = HotkeyListener(hotkeys)
-                self._hotkey_obj.start()
-                logging.info("已注册热键：%s", "、".join(self._hotkey_obj.combos))
+    def _reregister_hotkeys(self) -> None:
+        """按当前 cfg 重建热键监听。改配置后可以直接生效，不用重启。"""
+        old = self._hotkey_obj
+        if old is not None:
+            try:
+                old.stop()
             except Exception:
-                logging.exception("注册热键失败")
+                pass
+            self._hotkey_obj = None
+
+        mapping = self._build_hotkey_map()
+        if not mapping:
+            return
+        try:
+            from hotkeys import HotkeyListener
+
+            self._hotkey_obj = HotkeyListener(mapping)
+            self._hotkey_obj.start()
+            logging.info("已注册热键：%s", "、".join(self._hotkey_obj.combos))
+        except Exception:
+            logging.exception("注册热键失败")
+
+    def _suspend_hotkeys(self, suspend: bool) -> None:
+        """录制快捷键期间先停掉全局热键。
+
+        否则用户按下 Ctrl+Alt+Q 想把它设成"打开设置"，程序会先真的退出。
+        """
+        if suspend:
+            obj = self._hotkey_obj
+            if obj is not None:
+                try:
+                    obj.stop()
+                except Exception:
+                    pass
+        else:
+            self._reregister_hotkeys()
 
     def _build_hotkey_map(self) -> dict:
         spec = self.cfg.get("hotkeys", {}) or {}
@@ -754,6 +784,7 @@ class App:
                 self.root, self.cfg, CONFIG_PATH,
                 on_saved=self._on_settings_saved,
                 on_closed=self._on_settings_closed,
+                on_record_state=self._suspend_hotkeys,
             )
         except Exception:
             self.suspended = False
@@ -778,6 +809,9 @@ class App:
             self.popup.refresh_theme(self.cfg)
         except Exception:
             logging.exception("刷新浮窗主题失败")
+
+        # 快捷键改了就当场换掉监听，不用重启（旧组合已经注册过，不换就是"改了没反应"）
+        self._reregister_hotkeys()
 
         self._last_text = None
         x, y = self.root.winfo_pointerxy()
@@ -925,8 +959,9 @@ class App:
             self.engine = build_engine(self.cfg)
             self.capturer = SelectionCapturer(self.cfg)
             self.popup.refresh_theme(self.cfg)
+            self._reregister_hotkeys()
             ok = True
-            msg = "配置已重载（热键需重启程序）"
+            msg = "配置已重载"
         except Exception as e:
             ok = False
             msg = f"配置重载失败：{e}"

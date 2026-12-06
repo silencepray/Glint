@@ -47,7 +47,20 @@ SEARCH_TARGETS = {
     "普通搜索": "",
 }
 
-TABS = (("general", "常规"), ("engine", "翻译引擎"), ("look", "外观"))
+TABS = (("general", "常规"), ("keys", "快捷键"), ("engine", "翻译引擎"), ("look", "外观"))
+
+# 快捷键页的行：(配置键, 显示名, 提示)
+HOTKEY_ROWS = (
+    ("zh-CN", "译成简体中文", ""),
+    ("en", "译成英语", ""),
+    ("ja", "译成日语", ""),
+    ("search", "搜索选中的词", "选中后抓搜索结果，不弹浏览器"),
+    ("settings", "打开设置", ""),
+    ("reload", "重载配置", "改完 config.json 想立即生效时用"),
+    ("quit", "退出程序", ""),
+)
+
+HOTKEY_LABELS = {key: label for key, label, _ in HOTKEY_ROWS}
 
 
 class SettingsWindow:
@@ -59,14 +72,20 @@ class SettingsWindow:
         *,
         on_saved: Optional[Callable[[dict], None]] = None,
         on_closed: Optional[Callable[[], None]] = None,
+        on_record_state: Optional[Callable[[bool], None]] = None,
     ):
         self.root = root
         self.cfg = copy.deepcopy(cfg)
         self.cfg_path = cfg_path
         self.on_saved = on_saved
         self.on_closed = on_closed
+        # 录制热键时通知主程序把全局热键停掉，否则按下的组合会顺带触发旧动作
+        self.on_record_state = on_record_state
         self.scale = dpi_scale()
         self._active_tab = "general"
+        self._recording: Optional[str] = None
+        self._rec_mods: set[str] = set()
+        self._rec_backup = ""
 
         p = self.cfg.get("popup", {}) or {}
         self.theme_name = resolve_theme(p.get("theme", "auto"))
@@ -261,6 +280,7 @@ class SettingsWindow:
             self.pages[key] = page
 
         self._build_general(self.pages["general"])
+        self._build_hotkeys(self.pages["keys"])
         self._build_engine(self.pages["engine"])
         self._build_appearance(self.pages["look"])
 
@@ -330,6 +350,163 @@ class SettingsWindow:
         cb.pack()
         if not self._startup_usable:
             cb.configure(state="disabled")
+
+    # ---- 快捷键
+
+    def _build_hotkeys(self, parent: tk.Widget) -> None:
+        from hotkeys import format_combo
+
+        t = self.t
+        inner = self._card(parent, "全局快捷键")
+        spec = self.cfg.get("hotkeys", {}) or {}
+
+        tk.Label(
+            inner, text="点右边的框，然后按下要用的组合键。至少要带 Ctrl 或 Alt；"
+                        "留空的项不会注册。",
+            bg=t["bg_soft"], fg=t["muted"], font=self._font(8),
+            anchor="w", justify="left", wraplength=self._px(420),
+        ).pack(fill="x", pady=(0, self._px(6)))
+
+        self.hotkey_vars: dict[str, tk.StringVar] = {}
+        self.hotkey_labels: dict[str, tk.Label] = {}
+
+        for key, label, hint in HOTKEY_ROWS:
+            combo = str(spec.get(key) or "")
+            right = self._row(inner, label, hint)
+            var = tk.StringVar(value=combo)
+            self.hotkey_vars[key] = var
+
+            box = tk.Label(
+                right, text=format_combo(combo), width=16, anchor="center",
+                bg=t["bg"], fg=t["fg"], font=self._font(9),
+                relief="flat", bd=0, padx=self._px(6), pady=self._px(2),
+                highlightthickness=1, highlightbackground=t["border"],
+                cursor="hand2",
+            )
+            box.pack()
+            box.bind("<Button-1>", lambda e, k=key: self._begin_record(k))
+            self.hotkey_labels[key] = box
+
+        self.hotkey_msg = tk.Label(
+            inner, text="", bg=t["bg_soft"], fg=t["muted"], font=self._font(8),
+            anchor="w", justify="left", wraplength=self._px(430),
+        )
+        self.hotkey_msg.pack(fill="x", pady=(self._px(6), 0))
+
+    # ---- 录制态
+
+    _MOD_KEYSYMS = {
+        "Control_L": "ctrl", "Control_R": "ctrl",
+        "Alt_L": "alt", "Alt_R": "alt", "Alt_Gr": "alt",
+        "Shift_L": "shift", "Shift_R": "shift",
+        "Super_L": "cmd", "Super_R": "cmd", "Win_L": "cmd", "Win_R": "cmd",
+    }
+
+    def _state_mods(self, state: int) -> set[str]:
+        """从 Tk 的 event.state 里取修饰键。Windows 上 Alt 是 0x20000。"""
+        mods = set()
+        if state & 0x0004:
+            mods.add("ctrl")
+        if state & 0x0001:
+            mods.add("shift")
+        if state & 0x20000 or state & 0x0008:
+            mods.add("alt")
+        return mods
+
+    def _begin_record(self, key: str) -> None:
+        if self._recording == key:
+            self._end_record(apply=False)
+            return
+        if self._recording is not None:
+            self._end_record(apply=False)
+
+        from hotkeys import format_combo
+
+        self._recording = key
+        self._rec_mods = set()
+        self._rec_backup = self.hotkey_vars[key].get()
+
+        box = self.hotkey_labels[key]
+        box.configure(
+            text="按下组合键…", fg=self.t["accent"],
+            highlightbackground=self.t["accent"],
+        )
+        self.hotkey_msg.configure(text="按 Esc 取消", fg=self.t["muted"])
+
+        if self.on_record_state:
+            try:
+                self.on_record_state(True)
+            except Exception:
+                pass
+
+        self.win.bind("<KeyPress>", self._on_rec_key)
+        self.win.bind("<KeyRelease>", self._on_rec_release)
+        try:
+            self.win.focus_force()
+        except tk.TclError:
+            pass
+
+    def _on_rec_release(self, event) -> str:
+        name = self._MOD_KEYSYMS.get(event.keysym)
+        if name:
+            self._rec_mods.discard(name)
+        return "break"
+
+    def _on_rec_key(self, event) -> str:
+        from hotkeys import combo_from_press, format_combo
+
+        key = self._recording
+        if key is None:
+            return "break"
+
+        name = self._MOD_KEYSYMS.get(event.keysym)
+        if name:
+            self._rec_mods.add(name)
+            return "break"
+
+        if event.keysym == "Escape":
+            self._end_record(apply=False)
+            self.hotkey_msg.configure(text="已取消", fg=self.t["muted"])
+            return "break"
+
+        mods = self._rec_mods | self._state_mods(int(event.state))
+        combo = combo_from_press(int(event.keycode), mods)
+        if combo is None:
+            self._end_record(apply=False)
+            self.hotkey_msg.configure(
+                text="这个键单独用不了，请重按一次并带上 Ctrl 或 Alt", fg=self.t["error"],
+            )
+            return "break"
+
+        self.hotkey_vars[key].set(combo)
+        self._end_record(apply=True)
+        self.hotkey_msg.configure(
+            text=f"已设为 {format_combo(combo)}，别忘点“保存并生效”", fg=self.t["ok"],
+        )
+        return "break"
+
+    def _end_record(self, apply: bool) -> None:
+        from hotkeys import format_combo
+
+        key = self._recording
+        self._recording = None
+        try:
+            self.win.unbind("<KeyPress>")
+            self.win.unbind("<KeyRelease>")
+        except tk.TclError:
+            pass
+        if key is not None:
+            box = self.hotkey_labels.get(key)
+            if box is not None:
+                box.configure(
+                    text=format_combo(self.hotkey_vars[key].get()),
+                    fg=self.t["fg"], highlightbackground=self.t["border"],
+                )
+        if self.on_record_state:
+            try:
+                self.on_record_state(False)
+            except Exception:
+                pass
 
     # ---- 引擎
 
@@ -474,6 +651,8 @@ class SettingsWindow:
 
     def _pick_accent(self, color: str) -> None:
         # 先把当前表单里的其它改动固化回 cfg，否则重建会把没保存的编辑全丢掉
+        if self._recording is not None:
+            self._end_record(apply=False)
         self.var_accent.set(color)
         self._collect_into(self.cfg)
         self.cfg.setdefault("popup", {})["accent"] = color
@@ -509,7 +688,7 @@ class SettingsWindow:
         ).pack(side="left")
 
         tk.Label(
-            bar, text="快捷键在 config.json 的 hotkeys 段修改", bg=t["bg"],
+            bar, text="快捷键在「快捷键」页里点一下就能改", bg=t["bg"],
             fg=t["muted"], font=self._font(8), anchor="w",
         ).pack(side="left", padx=(self._px(10), 0))
 
@@ -556,6 +735,10 @@ class SettingsWindow:
         s = cfg.setdefault("search", {})
         s["lang"] = SEARCH_TARGETS.get(self.var_search_lang.get(), "python")
 
+        hk = cfg.setdefault("hotkeys", {})
+        for key, var in getattr(self, "hotkey_vars", {}).items():
+            hk[key] = var.get().strip()
+
         tr = cfg.setdefault("trigger", {})
         tr["on_drag_select"] = self.var_trigger.get() == "drag"
         tr["on_double_click"] = bool(self.var_double.get())
@@ -584,6 +767,22 @@ class SettingsWindow:
 
     def _save(self) -> None:
         new_cfg = self._collect_into(copy.deepcopy(self.cfg))
+
+        # 快捷键先校验：两个动作抢同一个组合、或压根没带修饰键，写进去就是静默失效
+        from hotkeys import validate_hotkeys
+
+        errors, warns = validate_hotkeys(new_cfg.get("hotkeys", {}), HOTKEY_LABELS)
+        if errors:
+            self.hotkey_msg.configure(text="；".join(errors), fg=self.t["error"])
+            self._switch_tab("keys")
+            return
+        if warns:
+            from tkinter import messagebox
+
+            if not messagebox.askyesno(
+                "快捷键冲突", "\n".join(warns) + "\n\n仍然保存吗？", parent=self.win,
+            ):
+                return
 
         # 开机自启直接写注册表，config 只是留个记录
         if getattr(self, "var_startup", None) is not None:
@@ -623,7 +822,10 @@ class SettingsWindow:
 
     def _reset(self) -> None:
         """把表单恢复到出厂值（不写盘，仍需点保存）。"""
+        from hotkeys import format_combo
+
         self.var_lang.set(lang_label("zh-CN"))
+        self.var_search_lang.set("Python")
         self.var_trigger.set("drag")
         self.var_double.set(False)
         self.var_min.set(2)
@@ -638,6 +840,21 @@ class SettingsWindow:
         self.var_err.set(True)
         self.var_startup.set(False)
         startup.disable()
+
+        # 快捷键回出厂组合。默认值只在 run.DEFAULT_CONFIG 里维护一份，这里按需读
+        defaults: dict = {}
+        try:
+            from run import DEFAULT_CONFIG
+
+            defaults = DEFAULT_CONFIG.get("hotkeys", {}) or {}
+        except Exception:
+            pass
+        for key, var in getattr(self, "hotkey_vars", {}).items():
+            var.set(str(defaults.get(key, "") or ""))
+            box = self.hotkey_labels.get(key)
+            if box is not None:
+                box.configure(text=format_combo(var.get()))
+
         self._render_engine_detail()
 
     # ---------------------------------------------------------------- 窗口
@@ -673,6 +890,8 @@ class SettingsWindow:
             pass
 
     def close(self) -> None:
+        if self._recording is not None:
+            self._end_record(apply=False)
         try:
             self.win.destroy()
         except tk.TclError:

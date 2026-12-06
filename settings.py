@@ -28,7 +28,7 @@ import tkinter as tk
 from tkinter import ttk
 from typing import Callable, Optional
 
-from langs import LANGUAGES, POPULAR, lang_label
+from langs import LANGUAGES, POPULAR, lang_label, lang_name
 from popup import dpi_scale
 from theme import palette, resolve_theme
 import startup
@@ -64,10 +64,14 @@ TABS = (
 )
 
 # 快捷键页的行：(配置键, 显示名, 提示)
-HOTKEY_ROWS = (
+# 前三个是默认就有的语言键；其余语言行由用户在页面上「添加语言」追加
+BASE_LANG_ROWS = (
     ("zh-CN", "译成简体中文", ""),
     ("en", "译成英语", ""),
     ("ja", "译成日语", ""),
+)
+
+ACTION_ROWS = (
     ("search", "搜索选中的词", "选中后抓搜索结果，不弹浏览器"),
     ("ocr", "截图翻译", "框选屏幕区域，用系统 OCR 认字后翻译"),
     ("settings", "打开设置", ""),
@@ -75,7 +79,32 @@ HOTKEY_ROWS = (
     ("quit", "退出程序", ""),
 )
 
+HOTKEY_ROWS = BASE_LANG_ROWS + ACTION_ROWS
+
 HOTKEY_LABELS = {key: label for key, label, _ in HOTKEY_ROWS}
+
+
+def is_lang_key(key: str) -> bool:
+    """这个热键键名是不是"翻译成某语言"。settings/search/quit 这些不是。"""
+    return key in LANGUAGES
+
+
+def lang_rows(spec: dict) -> list[tuple[str, str, str]]:
+    """按当前配置算出快捷键页要显示哪些语言行。
+
+    默认三种语言固定在最前，用户额外加的按 LANGUAGES 里的顺序排，
+    这样同一个配置每次打开都是同一个顺序，不会"上次加的行跑上面去"。
+    """
+    base = {k for k, _, _ in BASE_LANG_ROWS}
+    extra = [k for k in (spec or {}) if not k.startswith("_") and is_lang_key(k) and k not in base]
+    order = list(LANGUAGES)
+    extra.sort(key=lambda k: order.index(k) if k in order else 999)
+    return list(BASE_LANG_ROWS) + [(k, f"译成{lang_name(k)}", "") for k in extra]
+
+
+def build_hotkey_rows(spec: dict) -> list[tuple[str, str, str]]:
+    """整页的行：语言行在上，动作行在下。"""
+    return lang_rows(spec) + list(ACTION_ROWS)
 
 
 class SettingsWindow:
@@ -385,10 +414,22 @@ class SettingsWindow:
 
         self.hotkey_vars: dict[str, tk.StringVar] = {}
         self.hotkey_labels: dict[str, tk.Label] = {}
+        self.hotkey_actions: dict[str, tk.Label] = {}
+        base_keys = {k for k, _, _ in BASE_LANG_ROWS}
 
-        for key, label, hint in HOTKEY_ROWS:
+        # 两列：左边"译成某语言"（用户能加行，行数不固定），右边固定动作。
+        # 挤成一列的话加到第四种语言就会把底部的说明挤出可视区。
+        cols = tk.Frame(inner, bg=t["bg_soft"])
+        cols.pack(fill="x")
+        left = tk.Frame(cols, bg=t["bg_soft"])
+        left.pack(side="left", fill="x", expand=True)
+        right_col = tk.Frame(cols, bg=t["bg_soft"])
+        right_col.pack(side="left", fill="x", expand=True, padx=(self._px(14), 0))
+
+        for key, label, hint in build_hotkey_rows(spec):
             combo = str(spec.get(key) or "")
-            right = self._row(inner, label, hint)
+            host = left if is_lang_key(key) else right_col
+            right = self._row(host, label, hint)
             var = tk.StringVar(value=combo)
             self.hotkey_vars[key] = var
 
@@ -399,15 +440,83 @@ class SettingsWindow:
                 highlightthickness=1, highlightbackground=t["border"],
                 cursor="hand2",
             )
-            box.pack()
+            box.pack(side="left")
             box.bind("<Button-1>", lambda e, k=key: self._begin_record(k))
             self.hotkey_labels[key] = box
+
+            # 额外加的语言行给个 ×，不然只能清空键位、行还赖在那儿
+            if is_lang_key(key) and key not in base_keys:
+                kill = tk.Label(
+                    right, text="×", bg=t["bg_soft"], fg=t["muted"],
+                    font=self._font(10), cursor="hand2", padx=self._px(6),
+                )
+                kill.pack(side="left")
+                kill.bind("<Button-1>", lambda e, k=key: self._remove_lang_row(k))
+                self.hotkey_actions[key] = kill
+
+        add = tk.Label(
+            left, text="＋ 添加语言…", bg=t["bg_soft"], fg=t["accent"],
+            font=self._font(9), cursor="hand2", anchor="w",
+        )
+        add.pack(fill="x", pady=(self._px(8), 0))
+        add.bind("<Button-1>", lambda e: self._pick_lang(add))
 
         self.hotkey_msg = tk.Label(
             inner, text="", bg=t["bg_soft"], fg=t["muted"], font=self._font(8),
             anchor="w", justify="left", wraplength=self._px(430),
         )
         self.hotkey_msg.pack(fill="x", pady=(self._px(6), 0))
+
+    # ---- 动态语言行
+
+    def _stash_hotkeys(self) -> None:
+        """把页面上还没保存的键位先记回 self.cfg，重建页面时不丢。"""
+        spec = self.cfg.setdefault("hotkeys", {})
+        for key, var in self.hotkey_vars.items():
+            spec[key] = var.get()
+
+    def _rebuild_hotkeys_page(self) -> None:
+        page = self.pages["keys"]
+        for child in page.winfo_children():
+            child.destroy()
+        self._build_hotkeys(page)
+        self._switch_tab("keys")
+
+    def _pick_lang(self, anchor: tk.Label) -> None:
+        """列出还没加过的语言，选一个就多一行。"""
+        used = {k for k in self.hotkey_vars}
+        menu = tk.Menu(self.win, tearoff=0, font=self._font(9))
+        codes = [c for c in POPULAR + [c for c in LANGUAGES if c not in POPULAR] if c not in used]
+        if not codes:
+            menu.add_command(label="所有语言都加上了", state="disabled")
+        for i, code in enumerate(codes):
+            if i and i % 12 == 0:
+                menu.add_separator()
+            menu.add_command(
+                label=lang_name(code), command=lambda c=code: self._add_lang_row(c),
+            )
+        try:
+            menu.tk_popup(anchor.winfo_rootx(), anchor.winfo_rooty() + anchor.winfo_height())
+        finally:
+            menu.grab_release()
+
+    def _add_lang_row(self, code: str) -> None:
+        if code in self.hotkey_vars:
+            return
+        self._stash_hotkeys()
+        self.cfg["hotkeys"][code] = ""
+        self._rebuild_hotkeys_page()
+        self.hotkey_msg.configure(
+            text=f"已添加「{lang_name(code)}」：点它右边的框录制快捷键", fg=self.t["accent"],
+        )
+
+    def _remove_lang_row(self, code: str) -> None:
+        self._stash_hotkeys()
+        self.cfg["hotkeys"].pop(code, None)
+        self._rebuild_hotkeys_page()
+        self.hotkey_msg.configure(
+            text=f"已移除「{lang_name(code)}」的快捷键", fg=self.t["muted"],
+        )
 
     # ---- 录制态
 
@@ -512,6 +621,11 @@ class SettingsWindow:
         except tk.TclError:
             pass
         if key is not None:
+            if not apply:
+                # 取消/录不合法：把刚才的备份放回去，页面上的字和 config 始终一致
+                backup = getattr(self, "_rec_backup", "")
+                if backup:
+                    self.hotkey_vars[key].set(backup)
             box = self.hotkey_labels.get(key)
             if box is not None:
                 box.configure(
@@ -928,7 +1042,11 @@ class SettingsWindow:
         # 快捷键先校验：两个动作抢同一个组合、或压根没带修饰键，写进去就是静默失效
         from hotkeys import validate_hotkeys
 
-        errors, warns = validate_hotkeys(new_cfg.get("hotkeys", {}), HOTKEY_LABELS)
+        labels = dict(HOTKEY_LABELS)
+        for key in (new_cfg.get("hotkeys") or {}):
+            if is_lang_key(key) and key not in labels:
+                labels[key] = f"译成{lang_name(key)}"
+        errors, warns = validate_hotkeys(new_cfg.get("hotkeys", {}), labels)
         if errors:
             self.hotkey_msg.configure(text="；".join(errors), fg=self.t["error"])
             self._switch_tab("keys")
@@ -1087,3 +1205,4 @@ class SettingsWindow:
             self.win.focus_force()
         except tk.TclError:
             pass
+

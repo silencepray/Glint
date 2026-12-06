@@ -427,10 +427,13 @@ class CachedEngine(BaseEngine):
 # --------------------------------------------------------------------------
 
 
-def build_engine(cfg: dict) -> BaseEngine:
-    """按配置构造引擎；配置不完整时抛出 TranslationError，由上层展示给用户。"""
+def build_engine(cfg: dict, name: Optional[str] = None) -> BaseEngine:
+    """按配置构造引擎；配置不完整时抛出 TranslationError，由上层展示给用户。
+
+    name 用来临时指定另一个引擎（对照模式要同时持有两个主引擎之外的实例）。
+    """
     spec = cfg.get("engine", {}) or {}
-    name = (spec.get("name") or "mymemory").lower()
+    name = (name or spec.get("name") or "mymemory").lower()
     proxy = spec.get("proxy") or None
 
     if name == "mymemory":
@@ -452,6 +455,35 @@ def build_engine(cfg: dict) -> BaseEngine:
         raise TranslationError(f"未知引擎：{name}")
 
     return CachedEngine(engine)
+
+
+def primary_engine_name(cfg: dict) -> str:
+    spec = cfg.get("engine", {}) or {}
+    return (spec.get("name") or "mymemory").strip().lower()
+
+
+def compare_engine_name(cfg: dict) -> str:
+    """对照引擎的名字；空串表示没开对照。
+
+    和主引擎同名时也当作没开——两边调同一个接口只会得到两段一样的译文，
+    还白白多占一次限流额度。
+    """
+    spec = cfg.get("engine", {}) or {}
+    name = (spec.get("compare") or "").strip().lower()
+    if not name or name == primary_engine_name(cfg):
+        return ""
+    return name
+
+
+def build_compare_engine(cfg: dict) -> Optional["BaseEngine"]:
+    """构造对照引擎；没配或者建不起来就返回 None（对照只是锦上添花，不该拖垮翻译）。"""
+    name = compare_engine_name(cfg)
+    if not name:
+        return None
+    try:
+        return build_engine(cfg, name=name)
+    except TranslationError:
+        return None
 
 
 # --------------------------------------------------------------------------

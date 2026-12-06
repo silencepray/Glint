@@ -47,6 +47,14 @@ SEARCH_TARGETS = {
     "普通搜索": "",
 }
 
+# 对照引擎选项：关闭 = 空串（不额外请求）
+COMPARE_TARGETS = {
+    "关闭": "",
+    "MyMemory": "mymemory",
+    "百度翻译": "baidu",
+    "大模型": "openai",
+}
+
 TABS = (("general", "常规"), ("keys", "快捷键"), ("engine", "翻译引擎"), ("look", "外观"))
 
 # 快捷键页的行：(配置键, 显示名, 提示)
@@ -527,6 +535,16 @@ class SettingsWindow:
         self.detail_host.pack(fill="x", pady=(self._px(4), 0))
         self._render_engine_detail()
 
+        # 对照引擎：两个引擎各翻一遍，浮窗分两栏。串行请求，避免撞同一家限流
+        right = self._row(inner, "对照引擎", "选另一个引擎再翻一遍，浮窗分两栏对照；关闭则不加宽")
+        cur = (spec.get("compare") or "").strip().lower()
+        cur_label = next((k for k, v in COMPARE_TARGETS.items() if v == cur), "关闭")
+        self.var_compare = tk.StringVar(value=cur_label)
+        ttk.Combobox(
+            right, textvariable=self.var_compare, values=list(COMPARE_TARGETS.keys()),
+            state="readonly", width=16, font=self._font(9),
+        ).pack()
+
         test_row = tk.Frame(inner, bg=self.t["bg_soft"])
         test_row.pack(fill="x", pady=(self._px(8), 0))
         self.test_btn = tk.Button(
@@ -763,6 +781,10 @@ class SettingsWindow:
         for key, (var, group) in getattr(self, "_detail_vars", {}).items():
             spec.setdefault(group, {})[key] = var.get().strip()
 
+        compare = COMPARE_TARGETS.get(self.var_compare.get(), "")
+        # 和主引擎选成同一个就没意义了：两栏译文一模一样，还白占一次限流额度
+        spec["compare"] = "" if compare == spec["name"] else compare
+
         return cfg
 
     def _save(self) -> None:
@@ -805,6 +827,20 @@ class SettingsWindow:
             self.test_msg.configure(text="大模型引擎缺少 API Key，翻译会失败", fg=self.t["error"])
             return
 
+        # 对照引擎缺密钥不算致命（只是那一栏空着），但要说清楚
+        cmp_name = new_cfg["engine"].get("compare") or ""
+        if cmp_name == "baidu" and not (
+            new_cfg["engine"].get("baidu", {}).get("appid")
+            and new_cfg["engine"].get("baidu", {}).get("secret")
+        ):
+            self._switch_tab("engine")
+            self.test_msg.configure(text="对照引擎选了百度，但还没填 APP ID / 密钥", fg=self.t["error"])
+            return
+        if cmp_name == "openai" and not new_cfg["engine"].get("openai", {}).get("api_key"):
+            self._switch_tab("engine")
+            self.test_msg.configure(text="对照引擎选了大模型，但还没填 API Key", fg=self.t["error"])
+            return
+
         try:
             with open(self.cfg_path, "w", encoding="utf-8") as f:
                 json.dump(new_cfg, f, ensure_ascii=False, indent=2)
@@ -830,6 +866,8 @@ class SettingsWindow:
         self.var_double.set(False)
         self.var_min.set(2)
         self.var_engine.set("mymemory")
+        if hasattr(self, "var_compare"):
+            self.var_compare.set("关闭")
         self.var_theme.set("auto")
         self.var_accent.set("")
         self.var_width.set(400)

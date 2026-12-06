@@ -45,7 +45,7 @@ import ctypes
 import re
 import tkinter as tk
 from tkinter import font as tkfont
-from typing import Optional
+from typing import Callable, Optional
 
 from langs import lang_name
 from theme import blend, palette, resolve_theme, theme_signature, tint
@@ -137,6 +137,15 @@ class Popup:
         self._state = "normal"
         self._anim_i = 0
         self._sig: tuple = ()
+        # 钉住：一旦钉上就一直钉（本次运行内有效），不跟着每次翻译重置——
+        # 用户点图钉的意图是"我接下来要反复对照，别关"
+        self._pinned = False
+        # 对照引擎那一栏；没开对照时这些一直不 pack
+        self._cmp_active = False
+        self._cmp_text = ""
+        # 错误态的"重试"由主程序注入：它知道上一次的 (x, y, target, action)，
+        # 浮窗只负责在错误态把这个按钮露出来
+        self.retry_handler: Optional[Callable[[], None]] = None
 
         self.apply_config(cfg)
 
@@ -147,6 +156,8 @@ class Popup:
         self.p = p
 
         self.width = self._px(p.get("width", 400))
+        # 开对照时窗口会变宽，宽度用完要还原，所以留一份原始值
+        self.base_width = self.width
         self.max_height = self._px(p.get("max_height", 340))
         self.offset_x = self._px(p.get("offset_x", 18))
         self.offset_y = self._px(p.get("offset_y", 22))
@@ -228,7 +239,7 @@ class Popup:
             padx=self._px(4), pady=self._px(1),
         )
         self.close_btn.pack(side="right")
-        self.close_btn.bind("<Button-1>", lambda e: self.hide())
+        self.close_btn.bind("<Button-1>", lambda e: self._close())
         self.close_btn.bind("<Enter>", lambda e: self.close_btn.configure(fg=t["fg"]))
         self.close_btn.bind("<Leave>", lambda e: self.close_btn.configure(fg=t["muted"]))
 
@@ -258,6 +269,25 @@ class Popup:
         self.result.pack(side="left", fill="both", expand=True)
         self.result.configure(state="disabled")
 
+        # --- 对照栏（开"对照引擎"才 pack）---
+        # 和主译文并排两栏，各自独立滚动。分隔线用一个 1px 的 Frame，
+        # Tk 的 Text 没法画竖线，包一层最省事。
+        self.cmp_div = tk.Frame(self.res_box, bg=t["divider"], width=self._px(1))
+        self.cmp_box = tk.Frame(self.res_box, bg=t["bg"])
+        self.cmp_head = tk.Label(
+            self.cmp_box, text="", bg=t["bg"], fg=t["muted"],
+            font=self._font(self._px(8)), anchor="w",
+        )
+        self.cmp_head.pack(fill="x")
+        self.cmp_text = tk.Text(
+            self.cmp_box, wrap="word", bd=0, highlightthickness=0,
+            bg=t["bg"], fg=t["fg"], font=self._font(self.f_result),
+            padx=0, pady=0, cursor="arrow", height=1, width=1,
+            insertbackground=t["fg"],
+        )
+        self.cmp_text.pack(fill="both", expand=True)
+        self.cmp_text.configure(state="disabled")
+
         self.scrollbar = tk.Scrollbar(
             self.res_box, command=self.result.yview,
             width=self._px(7), bd=0, highlightthickness=0,
@@ -284,6 +314,29 @@ class Popup:
         self.copy_btn.bind("<Button-1>", lambda e: self._copy())
         self.copy_btn.bind("<Enter>", lambda e: self.copy_btn.configure(bg=t["accent_soft"]))
         self.copy_btn.bind("<Leave>", lambda e: self.copy_btn.configure(bg=t["bg"]))
+
+        # 图钉常驻脚注最右边（copy_btn 是动态 pack 的，后 pack 的会排在它左边）
+        self.pin_btn = tk.Label(
+            self.foot, text="钉住", bg=t["bg"], fg=t["muted"],
+            font=self._font(self._px(9)), cursor="hand2",
+            padx=self._px(7), pady=self._px(2),
+        )
+        self.pin_btn.pack(side="right")
+        self.pin_btn.bind("<Button-1>", lambda e: self.toggle_pin())
+        self.pin_btn.bind("<Enter>", lambda e: self.pin_btn.configure(bg=t["bg_hover"]))
+        self.pin_btn.bind("<Leave>", lambda e: self.pin_btn.configure(bg=t["bg"]))
+
+        # 重试只在错误态露出，且要主程序先注入 handler（它才知道上次在哪取的词）
+        self.retry_btn = tk.Label(
+            self.foot, text="重试", bg=t["bg"], fg=t["accent"],
+            font=self._font(self._px(9), bold=True), cursor="hand2",
+            padx=self._px(7), pady=self._px(2),
+        )
+        self.retry_btn.bind("<Button-1>", lambda e: self._retry())
+        self.retry_btn.bind("<Enter>", lambda e: self.retry_btn.configure(bg=t["accent_soft"]))
+        self.retry_btn.bind("<Leave>", lambda e: self.retry_btn.configure(bg=t["bg"]))
+
+        self._sync_pin_button()
 
         # --- 拖动：只在头部区域生效 ---
         for w in (self.head, self.lang_lbl, self.pill):
@@ -318,15 +371,17 @@ class Popup:
         if state == self._state:
             return
         self._state = state
+        self._paint_stripe(self._state_color())
+
+    def _state_color(self) -> str:
         t = self.t
-        color = {
+        return {
             "normal": t["accent"],
             "loading": t["accent"],
             "error": t["error"],
             "notice": t["muted"],
             "skipped": t["muted"],
-        }.get(state, t["accent"])
-        self._paint_stripe(color)
+        }.get(self._state, t["accent"])
 
     def _apply_no_activate(self) -> None:
         """给底层 HWND 加上 NOACTIVATE / TOOLWINDOW 扩展样式。"""
@@ -404,13 +459,141 @@ class Popup:
         self.copy_btn.configure(text="已复制 ✓", fg=t["ok"])
         self.root.after(1300, lambda: self.copy_btn.configure(text="复制", fg=t["accent"]))
 
+    # ---------------------------------------------------------------- 钉住
+
+    def toggle_pin(self) -> None:
+        """锁住自动收起。
+
+        钉住是"我接下来要照着它改代码/对照"的信号，所以不需要确认、
+        也不要每次翻译都重新问一遍——一旦钉上就一直是钉住的。
+        """
+        self._pinned = not self._pinned
+        self._sync_pin_button()
+        if self._pinned:
+            self._cancel_hide()
+        else:
+            self._schedule_hide()
+
+    def _close(self) -> None:
+        """点 ✕：钉住状态一起清掉，否则下次翻译会一直赖着不走。"""
+        self._pinned = False
+        self._sync_pin_button()
+        self.hide()
+
+    def _sync_pin_button(self) -> None:
+        if not self._built or getattr(self, "pin_btn", None) is None:
+            return
+        t = self.t
+        try:
+            if self._pinned:
+                self.pin_btn.configure(text="已钉住", fg=t["accent"])
+            else:
+                self.pin_btn.configure(text="钉住", fg=t["muted"])
+        except tk.TclError:
+            pass
+
+    # ---------------------------------------------------------------- 重试
+
+    def _retry(self) -> None:
+        if self.retry_handler is None:
+            return
+        # 必须先把浮窗收起来：重试会在同一个坐标再取一次词，
+        # 而 _start() 会跳过"触发点落在浮窗内"的请求
+        self.hide()
+        try:
+            self.retry_handler()
+        except Exception:
+            pass
+
+    # ---------------------------------------------------------------- 对照
+
+    def _apply_width_dependent(self) -> None:
+        """宽度变了要跟着重算的东西：原文换行宽度、顶部渐变条。"""
+        self.wrap = self.width - self.pad * 2 - self._px(24)
+        if not self._built:
+            return
+        try:
+            self.origin.configure(wraplength=self.wrap)
+        except tk.TclError:
+            pass
+        self._paint_stripe(self._state_color())
+
+    def _clear_compare(self) -> None:
+        """换一次新的翻译：收起对照栏、把宽度还原。"""
+        if self._built and self._cmp_active:
+            try:
+                self.cmp_box.pack_forget()
+                self.cmp_div.pack_forget()
+                self.cmp_text.configure(state="normal")
+                self.cmp_text.delete("1.0", "end")
+                self.cmp_text.configure(state="disabled")
+                self.cmp_head.configure(text="")
+            except tk.TclError:
+                pass
+        self._cmp_active = False
+        self._cmp_text = ""
+        if self.width != self.base_width:
+            self.width = self.base_width
+            self._apply_width_dependent()
+
+    def show_compare(self, rid: int, result: Result) -> None:
+        """第二个引擎的结果到了：把浮窗切成两栏。
+
+        主译文已经在左边了，这里只补右栏。宽度按 1.75 倍放宽并保持位置不动——
+        用户可能正在读左边的字，跳位比"宽一点"更烦人。
+        """
+        if not self._built or not self.visible or rid != self.request_id:
+            return
+        text = (result.text or "").strip()
+        if self._state != "normal" or not text:
+            return
+
+        t = self.t
+        self._cmp_text = text
+        try:
+            self.cmp_head.configure(
+                text=f"{result.engine} · {result.elapsed_ms}ms", fg=t["muted"],
+            )
+            self.cmp_text.configure(state="normal")
+            self.cmp_text.delete("1.0", "end")
+            self.cmp_text.insert("1.0", text)
+            self.cmp_text.configure(fg=t["fg"], state="disabled")
+            self.cmp_text.yview_moveto(0)
+        except tk.TclError:
+            return
+
+        if not self._cmp_active:
+            left, _top, right, _bottom = virtual_screen()
+            cap = (right - left) - self._px(40)
+            self.width = max(self.base_width, min(int(self.base_width * 1.75), cap))
+            self._apply_width_dependent()
+            self.cmp_div.pack(side="left", fill="y", padx=(self._px(10), self._px(10)))
+            self.cmp_box.pack(side="left", fill="both", expand=True)
+            self._cmp_active = True
+
+        self._resize((0, 0), keep_position=True)
+        self._schedule_hide()
+
     # ---------------------------------------------------------------- 尺寸
+
+    @staticmethod
+    def _packed(widget: tk.Misc) -> bool:
+        """控件当前是否由 pack 管理。
+
+        不能拿 winfo_ismapped() 判：浮窗刚被收起（withdraw）时窗口不可见，
+        里面的控件即使 pack 着也会返回 False，于是 pack_forget 被跳过，
+        下次显示就多出一个空块。
+        """
+        try:
+            return bool(widget.winfo_manager())
+        except tk.TclError:
+            return False
 
     def _text_area_width(self) -> int:
         """Text 组件实际可用宽度（像素），与 pack 之后的真实值对齐。"""
         extra = 0
         try:
-            if self.scrollbar.winfo_ismapped():
+            if self._packed(self.scrollbar):
                 extra = self.scrollbar.winfo_width()
         except Exception:
             extra = 0
@@ -437,7 +620,7 @@ class Popup:
             out.append(buf)
         return out
 
-    def _estimate_lines(self, text: str) -> int:
+    def _estimate_lines(self, text: str, avail: Optional[int] = None) -> int:
         """
         用字体度量自己算换行行数（兜底）。
 
@@ -451,7 +634,7 @@ class Popup:
         font = self._measure_font
         # 留 5% 余量：字体度量与实际排版会差一两个字，
         # 差一个字的代价是最后一行被裁掉半行
-        width = self._text_area_width() * 0.95
+        width = (avail if avail is not None else self._text_area_width()) * 0.95
         if width <= 10:
             return max(1, text.count("\n") + 1)
 
@@ -473,7 +656,7 @@ class Popup:
                     cur += w
         return max(1, lines)
 
-    def _measure_layout_lines(self) -> int:
+    def _measure_layout_lines(self, widget=None, text: str = "") -> int:
         """
         实测真实显示行数：把窗口临时撑到整屏高（alpha=0，用户看不见），
         调 update() 让窗口管理器真正应用尺寸，Text 才有空间把全文铺开。
@@ -481,7 +664,12 @@ class Popup:
         必须用 update() 而不是 update_idletasks()：
         后者不处理窗口尺寸变更消息，窗口还是原来那么大，
         Text 依然只布局可视的那几行——这正是之前反复数错的原因。
+
+        开对照时两栏各占一半宽，所以这里不能写死 self.result：
+        传哪个 Text 进去，就按它当前的实际宽度数（窗口撑高后列宽才定型）。
         """
+        widget = self.result if widget is None else widget
+        text = self._result_text if not text else text
         screen_h = virtual_screen()[3] - virtual_screen()[1]
 
         prev_alpha = None
@@ -498,7 +686,7 @@ class Popup:
             n = 0
             try:
                 # 用 "end" 而不是 "end-1c"：后者会漏掉最后一行（实测差一行）
-                got = self.result.count("1.0", "end", "update", "displaylines")
+                got = widget.count("1.0", "end", "update", "displaylines")
                 if isinstance(got, (tuple, list)):
                     n = int(got[0]) if got else 0
                 elif got:
@@ -507,11 +695,14 @@ class Popup:
                 n = 0
 
             if n <= 0:
-                n = self._estimate_lines(self._result_text)
+                # 兜底估算要按这一列的实际宽度算，两栏时列宽只有窗口的一半
+                col = self._text_area_width()
+                if self._cmp_active:
+                    col = int((col - self._px(21)) / 2)
+                n = self._estimate_lines(text, col)
 
             # 拉丁文本按词断行，行尾会留下放不下一整个词的空隙，
             # Tk 数出来的行数会比实际渲染少一行，只在多行时补
-            text = self._result_text
             if text and n >= 2:
                 cjk = len(_CJK_CHAR.findall(text))
                 if cjk < len(text) * 0.6:
@@ -526,7 +717,9 @@ class Popup:
                     pass
 
     def _fit_text_height(self) -> None:
-        self.result.configure(height=self._measure_layout_lines())
+        self.result.configure(height=self._measure_layout_lines(self.result, self._result_text))
+        if self._cmp_active:
+            self.cmp_text.configure(height=self._measure_layout_lines(self.cmp_text, self._cmp_text))
 
     def _resize(self, anchor: tuple[int, int], keep_position: bool = False) -> None:
         """
@@ -543,12 +736,12 @@ class Popup:
         clamped = h > self.max_height
 
         if clamped:
-            if not self.scrollbar.winfo_ismapped():
+            if not self._packed(self.scrollbar):
                 self.scrollbar.pack(side="right", fill="y")
                 self.win.update_idletasks()
             h = self.max_height
         else:
-            if self.scrollbar.winfo_ismapped():
+            if self._packed(self.scrollbar):
                 self.scrollbar.pack_forget()
                 self.win.update_idletasks()
                 h = self.win.winfo_reqheight()
@@ -595,12 +788,12 @@ class Popup:
 
     def _show_origin(self, origin_text: str) -> None:
         if self.show_origin and origin_text:
-            if not self.origin_box.winfo_ismapped():
+            if not self._packed(self.origin_box):
                 self.origin_box.pack(fill="x", padx=self.pad,
                                      pady=(self._px(8), self._px(9)), after=self.head)
             self.origin.configure(text=self._truncate_origin(origin_text))
         else:
-            if self.origin_box.winfo_ismapped():
+            if self._packed(self.origin_box):
                 self.origin_box.pack_forget()
             self.origin.configure(text="")
 
@@ -623,10 +816,15 @@ class Popup:
             self._set_state("error")
             self._set_result_text(error, t["error"])
             verb = "搜索" if target_lang == "search" else "翻译"
-            self.meta.configure(text=f"{verb}失败 · 可复制原因")
+            self.meta.configure(text=f"{verb}失败")
             # 错误态也保留复制按钮：用户要把报错贴给别人时用得上
             self.copy_btn.pack(side="right")
+            # 重试按钮固定出现，别让它跟 handler 注入时机绑在一起
+            # （没注入 handler 时 _retry() 自己会当无事发生）
+            self.retry_btn.pack(side="right", padx=(0, self._px(6)))
             return
+
+        self.retry_btn.pack_forget()
 
         if notice and result is None:
             self._set_state("notice")
@@ -757,6 +955,8 @@ class Popup:
         self._build()
         self._cancel_hide()
         self._cancel_fade()
+        # 新的一次翻译：上一次留下的对照栏要收掉，宽度回到底
+        self._clear_compare()
 
         self.request_id = rid if rid is not None else self.request_id + 1
         my_id = self.request_id
@@ -836,6 +1036,10 @@ class Popup:
         self.win = None
         self._built = False
         self._state = "normal"
+        # 窗口都重建了，对照栏自然没了；宽度也要回到底，否则下次弹出来是加宽版
+        self._cmp_active = False
+        self._cmp_text = ""
+        self.width = self.base_width
 
     # ---------------------------------------------------------------- 隐藏
 
@@ -843,6 +1047,9 @@ class Popup:
         self._cancel_hide()
         # 错误信息要留给用户看清、复制，不能几秒后自己消失
         if self._state == "error":
+            return
+        # 钉住了就一直留着，直到用户取消钉住或手动关掉
+        if self._pinned:
             return
         if self.auto_hide > 0:
             self._hide_job = self.root.after(int(self.auto_hide * 1000), self._hide_tick)

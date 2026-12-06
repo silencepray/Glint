@@ -277,6 +277,54 @@ def modifiers_down() -> bool:
 
 
 # --------------------------------------------------------------------------
+# UIA 跳过名单
+# --------------------------------------------------------------------------
+
+# 某个程序连续这么多次 UIA 取不到选区，就记成"别走 UIA 了"，
+# 之后直接走剪贴板。实测豆包、Discord 这类 Electron 应用永远拿不到
+# TextPattern，每次先问一遍 UIA 等于白等，还可能挂在 ControlFromPoint 上。
+UIA_FAIL_LIMIT = 3
+
+_uia_fails: dict[str, int] = {}
+_uia_skip: set[str] = set()
+_uia_lock = threading.Lock()
+
+
+def note_uia_result(proc: str, ok: bool, limit: int = UIA_FAIL_LIMIT) -> bool:
+    """记一次 UIA 成败。返回 True 表示这个进程刚被拉黑。"""
+    proc = (proc or "").strip().lower()
+    if not proc:
+        return False
+    with _uia_lock:
+        if ok:
+            _uia_fails.pop(proc, None)
+            _uia_skip.discard(proc)
+            return False
+        n = _uia_fails.get(proc, 0) + 1
+        _uia_fails[proc] = n
+        if n >= max(1, int(limit)) and proc not in _uia_skip:
+            _uia_skip.add(proc)
+            return True
+    return False
+
+
+def uia_skipped(proc: str) -> bool:
+    return (proc or "").strip().lower() in _uia_skip
+
+
+def reset_uia_skip(proc: str = "") -> None:
+    """清空跳过名单；传进程名只清那一个（改配置重载、或用户手动重试时用）。"""
+    with _uia_lock:
+        if proc:
+            key = proc.strip().lower()
+            _uia_skip.discard(key)
+            _uia_fails.pop(key, None)
+        else:
+            _uia_skip.clear()
+            _uia_fails.clear()
+
+
+# --------------------------------------------------------------------------
 # 取词
 # --------------------------------------------------------------------------
 
@@ -300,6 +348,8 @@ class SelectionCapturer:
         # 不设上限会把这个单线程池彻底堵死，后面的划词全部排队。
         self.grab_timeout: float = float(cap.get("grab_timeout_ms", 2500)) / 1000.0
         self.ignore_processes = {p.lower() for p in cap.get("ignore_processes", []) or []}
+        # 连续几次 UIA 失败就把这个进程拉黑（改成剪贴板优先）
+        self.uia_fail_limit = int(cap.get("uia_fail_limit", UIA_FAIL_LIMIT))
 
         trig = cfg.get("trigger", {}) or {}
         self.min_chars = int(trig.get("min_chars", 2))
@@ -366,13 +416,19 @@ class SelectionCapturer:
                 log.info("取词跳过：终端类窗口 %s", cls)
                 return None
 
-        if self._auto is not None:
+        if self._auto is not None and not (proc and uia_skipped(proc)):
             text = self._via_uia(x, y)
             log.debug("UIA 结果：%r", (text or "")[:80])
             if text:
+                note_uia_result(proc, True)
                 return GrabResult(text=self._clean(text), method="uia",
                                   elapsed_ms=int((time.monotonic() - t0) * 1000))
+            if note_uia_result(proc, False, self.uia_fail_limit):
+                log.info("UIA 对 %s 连续 %d 次没取到选区，之后直接走剪贴板",
+                         proc, self.uia_fail_limit)
             log.info("UIA 没取到选区，改用剪贴板兜底")
+        elif proc and uia_skipped(proc):
+            log.debug("UIA 对 %s 已跳过，直接走剪贴板", proc)
 
         text = self._via_clipboard()
         log.debug("剪贴板结果：%r", (text or "")[:80])

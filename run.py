@@ -59,7 +59,13 @@ from paths import (
     STATE_DIR,
 )
 import history as hist
-from translator import Result, build_engine, detect_lang
+from translator import (
+    Result,
+    build_compare_engine,
+    build_engine,
+    compare_engine_name,
+    detect_lang,
+)
 from version import APP_NAME, __version__
 
 
@@ -115,10 +121,14 @@ DEFAULT_CONFIG: dict = {
         "prefer_uia": True,
         "restore_clipboard": True,
         "copy_timeout_ms": 260,
+        # 同一进程连续这么多次 UIA 取不到选区，就不再问 UIA，直接走剪贴板
+        "uia_fail_limit": 3,
         "ignore_processes": ["explorer.exe", "SearchHost.exe"],
     },
     "engine": {
         "name": "mymemory",
+        # 对照引擎：非空时浮窗分两栏，第二个引擎串行再翻一遍。留空=关闭
+        "compare": "",
         "mymemory": {"email": ""},
         "openai": {
             "base_url": "https://ark.cn-beijing.volces.com/api/v3",
@@ -338,7 +348,12 @@ class App:
         self.root.withdraw()
 
         self.popup = Popup(self.root, self.cfg)
+        # 错误态的「重试」由主程序接管：浮窗不知道上一次取词在哪
+        self.popup.retry_handler = self._request_retry
         self.engine = build_engine(self.cfg)
+        self.compare_engine = build_compare_engine(self.cfg)
+        # 上一次请求的坐标与动作：错误态点「重试」时原样再来一次
+        self._last_req: Optional[dict] = None
         self.capturer = SelectionCapturer(self.cfg)
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="worker")
 
@@ -558,6 +573,10 @@ class App:
             self._on_grabbed(ev)
         elif kind == "done":
             self._on_done(ev)
+        elif kind == "compare":
+            self._on_compare(ev)
+        elif kind == "retry":
+            self._retry_last()
         elif kind == "error":
             self._on_error(ev)
         else:
@@ -611,6 +630,8 @@ class App:
         self._pending[rid] = {
             "anchor": (x, y), "target": target, "instant": instant, "action": action,
         }
+        # 记住这一组参数：出错时浮窗上的「重试」要原样再取一次
+        self._last_req = {"x": x, "y": y, "target": target, "action": action}
 
         # 这里故意不先弹浮窗。
         # 浮窗会盖在鼠标位置的右下方，而取词点就是鼠标位置：UIA 的
@@ -622,19 +643,42 @@ class App:
             self._grab_and_translate, rid, x, y, target, action,
         )
 
+    def _request_retry(self) -> None:
+        """浮窗上的「重试」：把队列里排一次原参数重跑（Tk 回调里不能直接取词）。"""
+        self.events.put({"kind": "retry"})
+
+    def _retry_last(self) -> None:
+        req = self._last_req
+        if not req:
+            return
+        logging.info("重试上一次取词 (%s,%s)", req["x"], req["y"])
+        # 用户明确点了重试，按"热键"对待：不做拖选去重，失败也要回话
+        self._start(req["x"], req["y"], req["target"], True, action=req["action"])
+
     def _grab_and_translate(
         self, rid: int, x: int, y: int, target: str, action: str = "translate",
     ) -> None:
-        """worker 线程：取词 → 按 action 处理（翻译 / 四语言示例 / 搜索）。"""
+        """worker 线程：取词 → 按 action 处理（翻译 / 搜索）→ 可选对照引擎。"""
+        # 取词失败时要点名"在哪个程序里没取到"，先记下这个坐标属于谁
+        proc = ""
+        try:
+            from capturer import process_name_of, window_under_point
+
+            hwnd = window_under_point(x, y)
+            if hwnd:
+                proc = process_name_of(hwnd) or ""
+        except Exception:
+            proc = ""
+
         try:
             grab = self.capturer.grab(x, y)
             if grab is None or not grab.text:
-                self.events.put({"kind": "empty", "rid": rid})
+                self.events.put({"kind": "empty", "rid": rid, "proc": proc})
                 return
 
             text = grab.text
             if len(text) < self.cfg["trigger"].get("min_chars", 2):
-                self.events.put({"kind": "empty", "rid": rid})
+                self.events.put({"kind": "empty", "rid": rid, "proc": proc})
                 return
 
             self.events.put({
@@ -658,9 +702,19 @@ class App:
                     logging.exception("action=%s", action)
                     msg = f"处理异常：{e}"
                 self.events.put({"kind": "error", "rid": rid, "msg": msg})
+                return
+
+            # 对照引擎：串行再翻一遍（并发打同一家接口最容易撞限流）。
+            # 主译文已经先发出去了，用户不用等第二个。
+            if action != "search" and self.compare_engine is not None:
+                try:
+                    second = self.compare_engine.translate(text, target)
+                    self.events.put({"kind": "compare", "rid": rid, "result": second})
+                except Exception as e:
+                    logging.info("对照引擎失败（不影响主译文）：%s", e)
         except Exception as e:
             logging.exception("grab")
-            self.events.put({"kind": "empty", "rid": rid, "err": str(e)})
+            self.events.put({"kind": "empty", "rid": rid, "err": str(e), "proc": proc})
 
     # ------------------------------------------------------------ 结果回填（主线程）
 
@@ -676,12 +730,18 @@ class App:
             return
 
         # 热键是用户的明确指令，取不到词必须回一句，
-        # 否则用户分不清是快捷键没生效，还是根本没选中文字
+        # 否则用户分不清是快捷键没生效，还是根本没选中文字。
+        # 顺带点名当前程序：Electron 应用（豆包、VS Code、Discord 这类）
+        # 是最常失败的，说出来比"没取到文字"有用得多。
         if pending is not None and pending.get("instant"):
+            proc = (ev.get("proc") or "").strip()
+            where = f"在 {proc} 里" if proc else ""
             if err and self.cfg.get("ui", {}).get("show_error_detail", True):
                 msg = f"取词失败：{err}"
+                if proc:
+                    msg += f"（{proc}）"
             else:
-                msg = "没取到选中的文字：先选中文字，把鼠标停在这段文字上，再按热键"
+                msg = f"{where}没取到选中的文字：先选中文字，把鼠标停在这段文字上，再按热键"
             self.popup.show("", pending["target"], pending["anchor"], error=msg, rid=rid)
 
     def _on_grabbed(self, ev: dict) -> None:
@@ -732,6 +792,14 @@ class App:
         )
 
         self._record_history(pending, result)
+
+    def _on_compare(self, ev: dict) -> None:
+        """第二个引擎的结果到了。浮窗自己判断 rid 是否还是当前那次。"""
+        try:
+            self.popup.show_compare(ev["rid"], ev["result"])
+            logging.info("对照结果已填入：%s", getattr(ev["result"], "engine", ""))
+        except Exception:
+            logging.exception("填充对照结果失败")
 
     def _record_history(self, pending: dict, result) -> None:
         """成功出结果时才落一条历史。
@@ -810,6 +878,10 @@ class App:
             self.engine = build_engine(self.cfg)
         except Exception:
             logging.exception("重建引擎失败")
+        try:
+            self.compare_engine = build_compare_engine(self.cfg)
+        except Exception:
+            logging.exception("重建对照引擎失败")
         try:
             self.capturer = SelectionCapturer(self.cfg)
         except Exception:
@@ -1022,6 +1094,7 @@ class App:
         self.cfg = load_config()
         try:
             self.engine = build_engine(self.cfg)
+            self.compare_engine = build_compare_engine(self.cfg)
             self.capturer = SelectionCapturer(self.cfg)
             self.popup.refresh_theme(self.cfg)
             self._reregister_hotkeys()

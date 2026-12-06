@@ -20,11 +20,20 @@
 
 ### 打包版（推荐）
 
-双击 `dist\Glint.exe`。没有安装过程，不需要 Python。
+有两种包，功能完全一样，按"启动速度 / 单文件"自己挑：
+
+| 下载 | 大小 | 怎么用 | 适合 |
+|---|---|---|---|
+| `Glint.exe`（单文件） | 约 33 MB | 双击就行，只有一个 exe | 图省事、随手放 U 盘 |
+| `Glint-1.4.0-onedir.zip`（目录版） | 约 33 MB | 解压到固定位置，双击里面的 `Glint.exe` | 天天用，嫌冷启动慢 |
+
+差别只在启动：单文件版每次启动都要把整包解压到 `%TEMP%\_MEIxxxx`，冷启动 3~5 秒（重启后第一次、或刚被杀软扫过时最明显）；目录版直接读磁盘上的文件，通常 1 秒内起来。目录版别拆开——`Glint.exe` 和同级的 `_internal` 文件夹必须放一起。
 
 第一次运行会在 exe 旁边自动生成 `config.json`。启动后程序常驻托盘（屏幕右下角），看不到主窗口是正常的。
 
-**注意：不要把 exe 单独拖到别的文件夹**——它和 `config.json` 是同目录关系，挪走等于换了一份新配置。
+**注意：不要把 exe 单独拖到别的文件夹**——它和 `config.json` 是同目录关系，挪走等于换了一份新配置。目录版挪动时要整个文件夹一起挪。
+
+从网盘/群里下载的 exe，Windows SmartScreen 会拦一次（因为没买代码签名证书）：点「更多信息」→「仍要运行」。想确认下到的是原包，核对发布页给出的 SHA256：`Get-FileHash .\Glint.exe -Algorithm SHA256`。
 
 运行日志不在 exe 旁边，在 `%LOCALAPPDATA%\Glint\translator.log`（崩溃记录 `crash.log` 也在那儿）。这样重新打包、清理 `dist` 都不会把日志一起删掉。日志按 512 KB 自动轮转，最多留 3 份备份（`translator.log.1` ~ `.3`），长期挂着也不会撑大。
 
@@ -276,7 +285,9 @@ build.ps1       一键打包
 
 ```powershell
 python -m pytest            # 只跑测试，约 2 秒
-.\build.ps1                 # 先跑测试，过了才打包
+.\build.ps1                 # 先跑测试，过了才打包（单文件 + 目录版，默认全打）
+.\build.ps1 -Mode onefile   # 只打单文件
+.\build.ps1 -Mode onedir    # 只打目录版 + zip
 ```
 
 测试不过，`build.ps1` 直接退出，不会产出 exe —— 打包前先过门禁，别发一个自己都没验过的包。
@@ -298,17 +309,22 @@ python -m pytest            # 只跑测试，约 2 秒
 
 加新功能时顺手补一条：这几个函数都是"改了不报错、但行为会悄悄变"的类型。
 
-产物 `dist\Glint.exe`，约 33 MB，单文件、无控制台。
+产物两个，都无控制台：
+
+- `dist\Glint.exe`：单文件，约 33 MB，冷启动要解压
+- `dist\Glint\`：目录版（`Glint.exe` + `_internal`），同时压成 `dist\Glint-<版本>-onedir.zip`
+- `dist\SHA256SUMS.txt`：上面每个包的 SHA256，发出去时一起给
 
 脚本内部固定了这几项，改的时候别丢：
 
-- `--onefile --windowed`
+- `--windowed`，单文件版再加 `--onefile`
 - `--hidden-import pystray._win32`、`pynput.keyboard._win32`、`pynput.mouse._win32`（这三个后端是动态导入的，不声明会运行时缺件）
 - `--collect-submodules comtypes`（UIA 依赖 comtypes 生成的包装）
 - `--icon` 必须传**绝对路径**：`--specpath build` 会把相对路径解析到 `build\` 下面
 - `--version-file build\version_info.txt`：由 `make_versionfile.py` 按 `version.py` 生成，所以 exe 右键「属性 → 详细信息」里的版本号和产品名永远和程序内一致，不用手工维护第二份
+- 两种产物的 `--workpath` / `--specpath` 分开（`build\onefile`、`build\onedir`），否则第二次打包会捡到上一次的中间件
 
-打包后必须用真机验证一次 `--selftest`，它会把模块导入、UIA 枚举、热键解析、热键实测的结果写进 `selftest.log`。
+打包后必须用真机验证一次 `--selftest`，它会把模块导入、UIA 枚举、热键解析、热键实测的结果写进 `selftest.log`（目录版写在它自己那一层）。
 
 ---
 

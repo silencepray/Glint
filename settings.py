@@ -55,7 +55,13 @@ COMPARE_TARGETS = {
     "大模型": "openai",
 }
 
-TABS = (("general", "常规"), ("keys", "快捷键"), ("engine", "翻译引擎"), ("look", "外观"))
+TABS = (
+    ("general", "常规"),
+    ("keys", "快捷键"),
+    ("engine", "翻译引擎"),
+    ("look", "外观"),
+    ("speech", "朗读"),
+)
 
 # 快捷键页的行：(配置键, 显示名, 提示)
 HOTKEY_ROWS = (
@@ -291,6 +297,7 @@ class SettingsWindow:
         self._build_hotkeys(self.pages["keys"])
         self._build_engine(self.pages["engine"])
         self._build_appearance(self.pages["look"])
+        self._build_speech(self.pages["speech"])
 
         # 底部
         self._build_footer(self.body)
@@ -667,6 +674,126 @@ class SettingsWindow:
         self._check(switches, "淡入动效", self.var_fade).pack(side="left", padx=(self._px(14), 0))
         self._check(switches, "失败原因", self.var_err).pack(side="left", padx=(self._px(14), 0))
 
+    def _build_speech(self, parent: tk.Widget) -> None:
+        """朗读设置：用的是 Windows 自带 SAPI，不用装任何东西。"""
+        sp = self.cfg.get("speech", {}) or {}
+        inner = self._card(parent, "语音朗读")
+
+        self.var_speech = tk.BooleanVar(value=bool(sp.get("enabled", True)))
+        self.var_auto_read = tk.BooleanVar(value=bool(sp.get("auto_read", False)))
+        self._check(inner, "启用朗读（浮窗上显示小喇叭）", self.var_speech).pack(anchor="w")
+        self._check(
+            inner, "译文出来后自动朗读", self.var_auto_read,
+        ).pack(anchor="w", pady=(self._px(2), 0))
+
+        right = self._row(inner, "音色", "「自动」按原文/译文语言挑一个")
+        self.voice_box = ttk.Combobox(
+            right, values=["自动"], state="readonly",
+            width=34, font=self._font(9),
+        )
+        cur_voice = (sp.get("voice") or "").strip()
+        self.voice_box.set(cur_voice or "自动")
+        self.voice_box.pack()
+        self._fill_voices(cur_voice)
+
+        right = self._row(inner, "语速", "-10 最慢，0 正常，10 最快")
+        self.var_rate = tk.IntVar(value=int(sp.get("rate", 0) or 0))
+        self._spin(right, self.var_rate, -10, 10).pack()
+
+        right = self._row(inner, "音量")
+        self.var_volume = tk.IntVar(value=int(sp.get("volume", 100)))
+        self._spin(right, self.var_volume, 0, 100, width=6).pack()
+
+        preview = tk.Frame(inner, bg=self.t["bg_soft"])
+        preview.pack(fill="x", pady=(self._px(8), 0))
+        self.preview_btn = tk.Button(
+            preview, text="试听", command=self._preview_speech,
+            bg=self.t["bg"], fg=self.t["fg"], font=self._font(9),
+            activebackground=self.t["bg_hover"], activeforeground=self.t["fg"],
+            relief="flat", highlightthickness=1, highlightbackground=self.t["border"],
+            padx=self._px(10), pady=self._px(3), cursor="hand2",
+        )
+        self.preview_btn.pack(side="left")
+        self.preview_msg = tk.Label(
+            preview, text="", bg=self.t["bg_soft"], fg=self.t["muted"],
+            font=self._font(8), anchor="w",
+        )
+        self.preview_msg.pack(side="left", padx=(self._px(10), 0))
+
+        tk.Label(
+            inner,
+            text="用的是 Windows 自带的语音（SAPI），不装额外组件。"
+                 "想加更多语言，去「设置 → 时间和语言 → 语音」里安装对应语音包。",
+            bg=self.t["bg_soft"], fg=self.t["muted"], font=self._font(8),
+            anchor="w", justify="left", wraplength=self._px(430),
+        ).pack(fill="x", pady=(self._px(8), 0))
+
+    def _fill_voices(self, cur_voice: str) -> None:
+        """音色列表要走 COM，可能卡几百毫秒，所以放后台线程里查。"""
+        def work() -> None:
+            import speech
+
+            voices = speech.list_voices()
+            try:
+                self.win.after(0, lambda: self._voices_ready(voices, cur_voice))
+            except (RuntimeError, tk.TclError):
+                # 窗口已经关了，没人要看这个列表了
+                pass
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _voices_ready(self, voices: list, cur_voice: str) -> None:
+        try:
+            if not self.win.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        values = ["自动"] + list(voices)
+        try:
+            self.voice_box.configure(values=values)
+            if cur_voice and cur_voice not in values:
+                # 配置里存的音色在这台机器上没有，退回自动，别显示一个陌生值
+                self.voice_box.set("自动")
+        except tk.TclError:
+            return
+        if not voices:
+            self.preview_msg.configure(text="没找到系统音色，朗读可能不可用", fg=self.t["error"])
+
+    def _preview_speech(self) -> None:
+        """试听用当前表单里的音色/语速，不必先保存。"""
+        import speech
+
+        voice = self.voice_box.get()
+        conf = {
+            "enabled": True,
+            "rate": int(self.var_rate.get() or 0),
+            "volume": int(self.var_volume.get() or 100),
+            "voice": "" if voice == "自动" else voice,
+        }
+        self.preview_msg.configure(text="正在试听…", fg=self.t["muted"])
+        self.preview_btn.configure(state="disabled")
+
+        def work() -> None:
+            ok = speech.speak_once(conf, "这是一段朗读试听，速度和音色都可以在这里调。", "zh-CN")
+            try:
+                self.win.after(0, lambda: self._preview_done(ok))
+            except (RuntimeError, tk.TclError):
+                pass
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _preview_done(self, ok: bool) -> None:
+        try:
+            if not self.win.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        self.preview_btn.configure(state="normal")
+        if ok:
+            self.preview_msg.configure(text="试听中，听到就行", fg=self.t["muted"])
+        else:
+            self.preview_msg.configure(text="朗读不可用：系统没装语音包", fg=self.t["error"])
+
     def _pick_accent(self, color: str) -> None:
         # 先把当前表单里的其它改动固化回 cfg，否则重建会把没保存的编辑全丢掉
         if self._recording is not None:
@@ -776,6 +903,13 @@ class SettingsWindow:
         cfg.setdefault("ui", {})["show_error_detail"] = bool(self.var_err.get())
         cfg["ui"]["autostart"] = bool(getattr(self, "var_startup", None) and self.var_startup.get())
 
+        sp = cfg.setdefault("speech", {})
+        sp["enabled"] = bool(self.var_speech.get())
+        sp["auto_read"] = bool(self.var_auto_read.get())
+        sp["rate"] = max(-10, min(10, int(self.var_rate.get() or 0)))
+        sp["volume"] = max(0, min(100, int(self.var_volume.get() or 100)))
+        sp["voice"] = "" if self.voice_box.get() == "自动" else self.voice_box.get()
+
         spec = cfg.setdefault("engine", {})
         spec["name"] = self.var_engine.get()
         for key, (var, group) in getattr(self, "_detail_vars", {}).items():
@@ -876,6 +1010,11 @@ class SettingsWindow:
         self.var_origin.set(True)
         self.var_fade.set(True)
         self.var_err.set(True)
+        self.var_speech.set(True)
+        self.var_auto_read.set(False)
+        self.var_rate.set(0)
+        self.var_volume.set(100)
+        self.voice_box.set("自动")
         self.var_startup.set(False)
         startup.disable()
 

@@ -59,6 +59,7 @@ from paths import (
     STATE_DIR,
 )
 import history as hist
+import speech
 from translator import (
     Result,
     build_compare_engine,
@@ -137,6 +138,17 @@ DEFAULT_CONFIG: dict = {
             "temperature": 0.0,
         },
         "baidu": {"appid": "", "secret": ""},
+    },
+    # 朗读（Windows 自带 SAPI，零新增依赖）
+    "speech": {
+        "enabled": True,
+        # 翻译完成自动读一遍译文；默认关，别一划词就出声
+        "auto_read": False,
+        # -10 ~ 10，0 是系统默认语速
+        "rate": 0,
+        "volume": 100,
+        # 空 = 按目标语言自动挑音色；也可以写死某个音色描述
+        "voice": "",
     },
     "popup": {
         "theme": "auto",
@@ -350,6 +362,13 @@ class App:
         self.popup = Popup(self.root, self.cfg)
         # 错误态的「重试」由主程序接管：浮窗不知道上一次取词在哪
         self.popup.retry_handler = self._request_retry
+        # 朗读同理：浮窗不碰 COM，把"读什么、什么语言"交给主程序
+        self.speaker = speech.Speaker(
+            lambda: (self.cfg.get("speech") or {}),
+            on_ready=self._on_speech_ready,
+        )
+        self.speaker.warmup()
+        self.popup.speak_handler = self._speak_text
         self.engine = build_engine(self.cfg)
         self.compare_engine = build_compare_engine(self.cfg)
         # 上一次请求的坐标与动作：错误态点「重试」时原样再来一次
@@ -579,6 +598,10 @@ class App:
             self._retry_last()
         elif kind == "error":
             self._on_error(ev)
+        elif kind == "speech_ready":
+            self.popup.set_speech_available(bool(ev.get("ok")) and speech.enabled(self.cfg.get("speech")))
+            if not ev.get("ok"):
+                logging.warning("朗读不可用，浮窗上的喇叭已收起")
         else:
             logging.warning("未知事件：%s", kind)
 
@@ -772,6 +795,31 @@ class App:
                 loading=True, source_lang=src, rid=rid,
             )
 
+    def _on_speech_ready(self, ok: bool) -> None:
+        """朗读线程在后台初始化完（可能在别的线程），转给主循环去改界面。"""
+        self.events.put({"kind": "speech_ready", "ok": ok})
+
+    def _sync_speech_buttons(self) -> None:
+        """关掉朗读时把喇叭收起来；重新打开且 SAPI 可用再放出来。"""
+        ok = self.speaker.available and speech.enabled(self.cfg.get("speech"))
+        self.popup.set_speech_available(ok)
+
+    def _speak_text(self, text: str, lang: str = "") -> None:
+        """浮窗上的喇叭：同一段再点一次就停，换一段就念新的。"""
+        text = (text or "").strip()
+        if not text:
+            return
+        cfg = self.cfg.get("speech") or {}
+        if not speech.enabled(cfg):
+            logging.info("朗读已关闭，忽略这次请求")
+            return
+        if self.speaker.current and speech.clip_text(text) == self.speaker.current:
+            self.speaker.stop()
+            logging.info("停止朗读")
+            return
+        self.speaker.say(text, lang)
+        logging.info("朗读 %s 字 · lang=%s", len(text), lang or "auto")
+
     def _on_done(self, ev: dict) -> None:
         rid = ev["rid"]
         pending = self._pending.pop(rid, None)
@@ -792,6 +840,15 @@ class App:
         )
 
         self._record_history(pending, result)
+
+        # 自动朗读：只读译文，不读搜索结果（代码念出来没意义，还吵）
+        if pending.get("action") != "search" and speech.auto_read(self.cfg.get("speech")):
+            target = result.text or ""
+            if target.strip():
+                try:
+                    self.speaker.say(target, result.target_lang)
+                except Exception:
+                    logging.exception("自动朗读失败")
 
     def _on_compare(self, ev: dict) -> None:
         """第二个引擎的结果到了。浮窗自己判断 rid 是否还是当前那次。"""
@@ -1097,6 +1154,7 @@ class App:
             self.compare_engine = build_compare_engine(self.cfg)
             self.capturer = SelectionCapturer(self.cfg)
             self.popup.refresh_theme(self.cfg)
+            self._sync_speech_buttons()
             self._reregister_hotkeys()
             ok = True
             msg = "配置已重载"
@@ -1128,6 +1186,10 @@ class App:
             except Exception:
                 pass
         self.executor.shutdown(wait=False, cancel_futures=True)
+        try:
+            self.speaker.shutdown()
+        except Exception:
+            pass
         try:
             self.root.quit()
         except Exception:
@@ -1334,6 +1396,19 @@ def run_selftest() -> int:
         )
     except Exception as e:
         rec(f"history           : FAIL {e}")
+
+    rec("")
+    try:
+        # 朗读走系统 SAPI：这里只枚举音色，不真出声（自检不该突然响起来）
+        voices = speech.list_voices()
+        if voices:
+            rec(f"speech            : {len(voices)} 个音色 · {voices[0]}")
+            if len(voices) > 1:
+                rec(f"                    {voices[1]}")
+        else:
+            rec("speech            : 没找到系统音色（朗读会不可用）")
+    except Exception as e:
+        rec(f"speech            : FAIL {e}")
 
     text = "\n".join(lines)
     out = os.path.join(BASE_DIR, "selftest.log")

@@ -146,6 +146,12 @@ class Popup:
         # 错误态的"重试"由主程序注入：它知道上一次的 (x, y, target, action)，
         # 浮窗只负责在错误态把这个按钮露出来
         self.retry_handler: Optional[Callable[[], None]] = None
+        # 朗读同样由主程序接管：浮窗不碰 COM，只负责把"读这段、用这个语言"传出去
+        self.speak_handler: Optional[Callable[[str, str], None]] = None
+        self._origin_text = ""
+        self._source_lang = "auto"
+        self._target_lang = "zh-CN"
+        self._speech_ok = True
 
         self.apply_config(cfg)
 
@@ -250,7 +256,19 @@ class Popup:
             font=self._font(self._px(9)), anchor="w", justify="left",
             wraplength=self.wrap,
         )
-        self.origin.pack(fill="x", padx=self._px(10), pady=self._px(7))
+        self.origin.pack(fill="x", padx=(self._px(10), self._px(26)), pady=self._px(7))
+
+        # 原文的喇叭：要读原文时不用先划一遍再复制出去。
+        # 用 place 浮在右上角，不参与 pack 顺序——否则"原文被隐藏又显示"时
+        # 它会掉到原文下面去。
+        self.origin_speak = tk.Label(
+            self.origin_box, text="♪", bg=t["bg_soft"], fg=t["muted"],
+            font=self._font(self._px(10)), cursor="hand2",
+        )
+        self.origin_speak.place(relx=1.0, x=-self._px(6), y=self._px(6), anchor="ne")
+        self.origin_speak.bind("<Button-1>", lambda e: self._speak("origin"))
+        self.origin_speak.bind("<Enter>", lambda e: self.origin_speak.configure(fg=t["accent"]))
+        self.origin_speak.bind("<Leave>", lambda e: self.origin_speak.configure(fg=t["muted"]))
 
         # --- 分割线 ---
         self.sep = tk.Frame(self.body, bg=t["divider"], height=1)
@@ -325,6 +343,16 @@ class Popup:
         self.pin_btn.bind("<Button-1>", lambda e: self.toggle_pin())
         self.pin_btn.bind("<Enter>", lambda e: self.pin_btn.configure(bg=t["bg_hover"]))
         self.pin_btn.bind("<Leave>", lambda e: self.pin_btn.configure(bg=t["bg"]))
+
+        # 朗读：读的是译文（原文那个喇叭在原文块里）。跟着 copy 一起动态出现
+        self.speak_btn = tk.Label(
+            self.foot, text="朗读", bg=t["bg"], fg=t["muted"],
+            font=self._font(self._px(9)), cursor="hand2",
+            padx=self._px(7), pady=self._px(2),
+        )
+        self.speak_btn.bind("<Button-1>", lambda e: self._speak("result"))
+        self.speak_btn.bind("<Enter>", lambda e: self.speak_btn.configure(fg=t["accent"]))
+        self.speak_btn.bind("<Leave>", lambda e: self.speak_btn.configure(fg=t["muted"]))
 
         # 重试只在错误态露出，且要主程序先注入 handler（它才知道上次在哪取的词）
         self.retry_btn = tk.Label(
@@ -502,6 +530,52 @@ class Popup:
         self.hide()
         try:
             self.retry_handler()
+        except Exception:
+            pass
+
+    # ---------------------------------------------------------------- 朗读
+
+    def set_speech_available(self, ok: bool) -> None:
+        """SAPI 初始化失败时把两个喇叭收起来，别给用户点不出声的按钮。"""
+        self._speech_ok = bool(ok)
+        self._sync_speak_buttons()
+
+    def _sync_speak_buttons(self) -> None:
+        if not self._built:
+            return
+        has_result = self._state == "normal" and bool(self._result_text.strip())
+        if self._speech_ok and has_result:
+            if not self._packed(self.speak_btn):
+                self.speak_btn.pack(side="right", padx=(0, self._px(4)))
+        else:
+            self.speak_btn.pack_forget()
+
+        show_origin = (
+            self._speech_ok
+            and bool(self._origin_text.strip())
+            and self._packed(self.origin_box)
+        )
+        if show_origin:
+            if not self.origin_speak.winfo_ismapped():
+                self.origin_speak.place(
+                    relx=1.0, x=-self._px(6), y=self._px(6), anchor="ne",
+                )
+        else:
+            self.origin_speak.place_forget()
+
+    def _speak(self, kind: str) -> None:
+        """kind: "result" 读译文，其余读原文。"""
+        if not self._speech_ok or self.speak_handler is None:
+            return
+        if kind == "result":
+            text, lang = self._result_text, self._target_lang
+        else:
+            text, lang = self._origin_text, self._source_lang
+        text = (text or "").strip()
+        if not text:
+            return
+        try:
+            self.speak_handler(text, lang)
         except Exception:
             pass
 
@@ -787,6 +861,7 @@ class Popup:
         self.lang_lbl.configure(text=f"{left}  →  {right}")
 
     def _show_origin(self, origin_text: str) -> None:
+        self._origin_text = origin_text or ""
         if self.show_origin and origin_text:
             if not self._packed(self.origin_box):
                 self.origin_box.pack(fill="x", padx=self.pad,
@@ -796,6 +871,7 @@ class Popup:
             if self._packed(self.origin_box):
                 self.origin_box.pack_forget()
             self.origin.configure(text="")
+        self._sync_speak_buttons()
 
     def _apply_content(
         self, target_lang: str, origin_text: str,
@@ -805,9 +881,13 @@ class Popup:
         t = self.t
         self._stop_loading_anim()
 
+        self._target_lang = target_lang
+        self._source_lang = source_lang
+
         # result 里带了源语言时以它为准，调用方忘了传也不会显示成"自动识别"
         if result is not None and result.source_lang not in ("auto", "", None):
             source_lang = result.source_lang
+            self._source_lang = source_lang
 
         self._show_origin(origin_text)
         self._set_lang_pair(source_lang, target_lang)
@@ -822,6 +902,7 @@ class Popup:
             # 重试按钮固定出现，别让它跟 handler 注入时机绑在一起
             # （没注入 handler 时 _retry() 自己会当无事发生）
             self.retry_btn.pack(side="right", padx=(0, self._px(6)))
+            self._sync_speak_buttons()
             return
 
         self.retry_btn.pack_forget()
@@ -831,6 +912,7 @@ class Popup:
             self._set_result_text(notice, t["muted"])
             self.meta.configure(text="")
             self.copy_btn.pack_forget()
+            self._sync_speak_buttons()
             return
 
         self.copy_btn.pack(side="right")
@@ -844,6 +926,7 @@ class Popup:
             self._set_result_text(verb, t["muted"])
             self.meta.configure(text="")
             self._start_loading_anim()
+            self._sync_speak_buttons()
             return
 
         self._loading = False
@@ -852,6 +935,7 @@ class Popup:
             self._set_state("normal")
             self._set_result_text("", t["fg"])
             self.meta.configure(text="")
+            self._sync_speak_buttons()
             return
 
         if result.skipped:
@@ -871,6 +955,7 @@ class Popup:
         if notice and not result.skipped:
             info = f"{notice} · {info}" if info else notice
         self.meta.configure(text=info)
+        self._sync_speak_buttons()
 
     # ---------------------------------------------------------------- 动效
 

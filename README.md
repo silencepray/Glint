@@ -209,11 +209,25 @@ build.ps1       一键打包
 
 ---
 
-## 八、重新打包
+## 八、测试与重新打包
 
 ```powershell
-.\build.ps1
+python -m pytest            # 只跑测试，约 2 秒
+.\build.ps1                 # 先跑测试，过了才打包
 ```
+
+测试不过，`build.ps1` 直接退出，不会产出 exe —— 打包前先过门禁，别发一个自己都没验过的包。
+
+测试只覆盖纯函数，不联网、不弹窗、不动真实配置（配置类用例全部写临时文件）：
+
+| 文件 | 覆盖 |
+|---|---|
+| `tests/test_langs.py` | `detect_lang()` 各书写系统（假名/谚文/西里尔/阿拉伯/泰文/希腊/希伯来/天城文）、符号数字不参与判定、语言码映射 |
+| `tests/test_translator_text.py` | `clean_output()` 实体与制表符、`chunk_text()` 分段边界与硬切、`CachedEngine` 命中/淘汰/失败不缓存 |
+| `tests/test_config.py` | `deep_merge()` 合并语义、老配置 `hotkeys.code` 清理、配置损坏回退、`last_version` 记录、`_skip_point` 边界 |
+| `tests/test_codegen.py` | `query_of()` 补词规则（前缀/后缀/普通搜索/已含语言名）、`search_url()` 各引擎 |
+
+加新功能时顺手补一条：这几个函数都是"改了不报错、但行为会悄悄变"的类型。
 
 产物 `dist\Glint.exe`，约 33 MB，单文件、无控制台。
 

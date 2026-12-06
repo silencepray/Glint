@@ -9,10 +9,17 @@ param(
 $ErrorActionPreference = "Stop"
 Set-Location -LiteralPath $PSScriptRoot
 
-Write-Host "== 1/3 生成图标 =="
+Write-Host "== 1/4 跑测试 =="
+& $Python -m pytest -q
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "测试没通过，停止打包（改完再跑一遍 .\build.ps1）" -ForegroundColor Red
+    exit 1
+}
+
+Write-Host "== 2/4 生成图标 =="
 & $Python make_icon.py
 
-Write-Host "== 2/3 PyInstaller 打包（第一次约 1-3 分钟）=="
+Write-Host "== 3/4 PyInstaller 打包（第一次约 1-3 分钟）=="
 $icon = Join-Path $PSScriptRoot "assets\app.ico"
 if (-not (Test-Path -LiteralPath $icon)) {
     Write-Host "图标不存在：$icon" -ForegroundColor Red
@@ -37,7 +44,7 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 
-Write-Host "== 3/3 完成 =="
+Write-Host "== 4/4 完成 =="
 $exe = Join-Path $PSScriptRoot "dist\Glint.exe"
 if (Test-Path -LiteralPath $exe) {
     $size = [math]::Round((Get-Item -LiteralPath $exe).Length / 1MB, 1)
